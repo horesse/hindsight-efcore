@@ -12,7 +12,7 @@ Hindsight follows semantic versioning: a minor or patch release never needs a co
 but it may add a manual database step (listed here) or start rejecting something that was silently
 wrong before. The one exception is 1.4, which renames two `ChangeContext` members (below).
 
-## Upgrading to 2.0
+## Upgrading to 11.0
 
 - Target `net11.0` or later. Update EF Core and `dotnet-ef` to 11.0.1 or later in the 11.x line,
   and the Npgsql EF Core provider to 11.x.

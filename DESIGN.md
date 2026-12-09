@@ -561,16 +561,16 @@ Package `Hindsight.EntityFrameworkCore.PostgreSQL`, namespace `Hindsight`. `Chro
 
 ## D11. Versioning and release
 
-MinVer from git tags. A GitHub Release with tag `vX.Y.Z[-preview.N]` is the only path to nuget.org;
-publishing uses nuget.org Trusted Publishing (OIDC) behind a reviewed `nuget` environment — no API key is stored.
+MinVer derives the package version from the GitHub release tag. Publish a candidate as a prerelease
+with a tag such as `v11.0.0-rc.1`, then use `v11.0.0` for the stable release. Release Drafter accepts an
+exact prerelease version through its manual workflow. Publishing uses nuget.org Trusted Publishing
+(OIDC) behind a reviewed `nuget` environment.
 Package validation (`EnablePackageValidation`) and PublicAPI analyzers guard the public surface.
 
-**2.0 milestone tracking.** Whether `HistoryWriter.Trigger` becomes the default writer (see Open
-questions) is a decision reserved for a deliberate 2.0 release — it needs a major version bump and its
-own upgrade-guide migration note, not a patch. A GitHub milestone for 2.0 should carry this question so
-it isn't lost between now and whenever that release is actually cut.
+**Default writer milestone.** Track any proposed change to the default writer in a major release
+milestone (see Open questions). Such a change needs its own migration note in the upgrade guide.
 
-**Supported versions.** Hindsight 2.0 targets `net11.0` and supports the EF Core and Npgsql 11.x
+**Supported versions.** Hindsight 11.0 targets `net11.0` and supports the EF Core and Npgsql 11.x
 lines. `Directory.Packages.props` sets the EF Core floor at 11.0.1, the current stable patch at the
 time of the upgrade, and the Npgsql provider floor at 11.0.0. CI tests that pairing. Consumers can
 resolve newer 11.x versions. SQLite is used only to test provider rejection and follows the same
@@ -580,7 +580,7 @@ The .NET 11 requirement is a breaking change. Package validation keeps the 1.4.3
 records the targeted removal of `net10.0` in `CompatibilitySuppressions.xml`. The shipped public
 API remains guarded by the PublicAPI analyzer. The bundled HDST001 analyzer targets
 `netstandard2.0` and uses Roslyn 5.12, the compiler in the minimum .NET 11 SDK.
-MinVer uses 2.0 as the version floor for builds ahead of the first 2.0 tag.
+MinVer uses 11.0 as the version floor for builds ahead of the first 11.0 tag.
 
 **How the floors are maintained.** Dependabot leaves the EF Core and Npgsql floor pins alone.
 When the supported floor changes, update this decision and explain why. CI tests the pinned
@@ -1343,7 +1343,7 @@ errors, which would allow an `InvalidOperationException` consistently.
 
 ## Open questions (resolve in the spike, then move up)
 
-### Should `HistoryWriter.Trigger` become the default in v2.0? — opened 2026-09-12
+### Should `HistoryWriter.Trigger` become the default in a future major release? — opened 2026-09-12
 
 Not decided. `HistoryWriter.Interceptor` is `= 0` and therefore what `UseHindsight()` gives a caller
 who never calls `UseHistoryWriter(...)` — see `Infrastructure/HindsightOptionsExtension.cs`. D3
@@ -1367,19 +1367,18 @@ For those callers, `Trigger` is not just non-default, it is unusable, and a defa
 role can't execute) for anyone in that position who upgrades without reading the release notes.
 
 **The migration path this needs, if we do it.** Flipping the default is a breaking behavior change
-(D11: MinVer semver from git tags), and it is not just a code default — an existing 1.x user who
-upgrades to 2.0 with no explicit `UseHistoryWriter(...)` call would silently: (a) start getting
+(D11: MinVer semver from git tags). An existing user who upgrades to a version with the new default
+and has no explicit `UseHistoryWriter(...)` call would silently (a) start getting
 `now()` timestamps instead of `TimeProvider` ones (breaks any test or code that reasoned about
 injected time), and (b) get trigger DDL — `CREATE FUNCTION` / `CREATE TRIGGER` — injected into their
 *next* `dotnet ef migrations add`, which they did not ask for and which may fail outright if their
 migration role lacks the privilege. A bare "default changed" line in the release notes is not enough.
-The 2.0 upgrade guide (`docs/reference/upgrading.md`) needs its own migration-path section spelling out, roughly: "2.0 changes the
-default `HistoryWriter` from `Interceptor` to `Trigger`. If you never called `UseHistoryWriter(...)`
+The upgrade guide (`docs/reference/upgrading.md`) needs a section explaining the change. "This release
+changes the default `HistoryWriter` from `Interceptor` to `Trigger`. If you never called `UseHistoryWriter(...)`
 explicitly, upgrading will change your history's timestamp source from `TimeProvider` to `now()` and
 add trigger DDL to your next migration. If you need to defer this — including if your database role
 cannot create functions or triggers — pin `UseHistoryWriter(HistoryWriter.Interceptor)` explicitly
-before upgrading, which keeps 1.x behavior unchanged."
+before upgrading."
 
-**What would make us revisit/resolve this:** a decision, before a 2.0 milestone is cut, on whether the
-default flips (see D11 — a 2.0 milestone should track this so it isn't decided by drive-by PR); if it
-does, the upgrade guide above ships in the same release, not after.
+Revisit when a major release milestone explicitly includes the default writer decision (D11). If the
+default changes, ship the upgrade guide in the same release.

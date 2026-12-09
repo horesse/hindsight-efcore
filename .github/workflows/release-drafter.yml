@@ -18,6 +18,11 @@ on:
   # Redraw the draft on demand - e.g. after labelling a PR that was merged unlabelled, which the
   # drafter would otherwise not notice until the next push to master.
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Exact draft version (for example 11.0.0-rc.1)"
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -31,6 +36,8 @@ jobs:
       contents: write # update the draft release
     steps:
       - uses: release-drafter/release-drafter@v7
+        with:
+          version: ${{ inputs.version }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 

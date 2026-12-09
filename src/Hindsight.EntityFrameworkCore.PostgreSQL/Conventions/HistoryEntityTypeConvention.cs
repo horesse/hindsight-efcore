@@ -879,6 +879,7 @@ internal sealed class HistoryEntityTypeConvention(
         foreach (var snapshotIndex in snapshotHistory.GetIndexes())
         {
             var indexColumns = snapshotIndex.Properties
+                .OfType<IProperty>()
                 .Select(p => p.GetColumnName())
                 .Where(column => column is not null)
                 .Select(column => column!)
@@ -951,10 +952,10 @@ internal sealed class HistoryEntityTypeConvention(
         var periodEnd = (string?)source[HindsightAnnotationNames.PeriodEndColumnName]
             ?? TemporalEntityTypeBuilderExtensions.DefaultPeriodEndColumnName;
 
-        var start = AddScalarColumn(historyBuilder, periodStart, typeof(DateTime), nullable: false);
+        var start = AddScalarColumn(historyBuilder, periodStart, typeof(DateTimeOffset), nullable: false);
         start?.HasColumnType(TimestamptzColumnType);
 
-        var end = AddScalarColumn(historyBuilder, periodEnd, typeof(DateTime), nullable: false);
+        var end = AddScalarColumn(historyBuilder, periodEnd, typeof(DateTimeOffset), nullable: false);
         end?.HasColumnType(TimestamptzColumnType);
         end?.HasDefaultValueSql(PeriodEndDefaultSql);
     }
@@ -1040,15 +1041,9 @@ internal sealed class HistoryEntityTypeConvention(
         IReadOnlyProperty source,
         Type clrType,
         string columnName)
-    {
-        var builder = historyBuilder.Property(clrType, columnName);
-        if (builder is not null && source.GetElementType() is { } elementType)
-        {
-            builder.Metadata.SetElementType(elementType.ClrType);
-        }
-
-        return builder;
-    }
+        => source.GetElementType() is { } elementType
+            ? historyBuilder.PrimitiveCollection(clrType, columnName, elementType.ClrType)
+            : historyBuilder.Property(clrType, columnName);
 
     private static Type AsNullable(Type clrType)
         => clrType.IsValueType && Nullable.GetUnderlyingType(clrType) is null

@@ -1,6 +1,6 @@
 name: Release
 
-# Triggered by publishing a GitHub Release whose tag is `vX.Y.Z` or `vX.Y.Z-preview.N`.
+# Triggered by publishing a GitHub Release whose tag is `vX.Y.Z` or a prerelease such as `vX.Y.Z-rc.N`.
 # MinVer derives the package version from that tag, so the release tag IS the version —
 # nothing to edit in csproj files. The release notes are the draft Release Drafter keeps from merged
 # PR titles. After the push, a stable release also publishes its documentation version (docs.yml).
@@ -45,7 +45,7 @@ jobs:
         run: |
           TAG='${{ github.event.release.tag_name }}'
           if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
-            echo "::error::Release tag '$TAG' must look like v1.2.3 or v1.2.3-preview.1"
+            echo "::error::Release tag '$TAG' must look like v1.2.3 or v1.2.3-rc.1"
             exit 1
           fi
 

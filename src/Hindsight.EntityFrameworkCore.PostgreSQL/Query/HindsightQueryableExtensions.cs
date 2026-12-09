@@ -66,7 +66,7 @@ public static class HindsightQueryableExtensions
         // Carry the instant as member access on a captured object, not Expression.Constant(asOf): EF
         // then treats it as a query parameter, so the compiled-query cache is shared across instants
         // and the value lands in SQL as a parameter, not a literal.
-        var parameter = new AsOfParameter(asOf.UtcDateTime);
+        var parameter = new AsOfParameter(asOf.ToUniversalTime());
 
         return source.Provider.CreateQuery<TEntity>(
             Expression.Call(
@@ -278,7 +278,7 @@ public static class HindsightQueryableExtensions
 
     // Marker only: HindsightQueryExpressionInterceptor rewrites the AsOf(...) call before compilation.
     // Reaching this body means the interceptor is not in the pipeline.
-    private static IQueryable<TEntity> MarkAsOf<TEntity>(IQueryable<TEntity> source, DateTime asOfUtc)
+    private static IQueryable<TEntity> MarkAsOf<TEntity>(IQueryable<TEntity> source, DateTimeOffset asOfUtc)
         where TEntity : class
         => throw new InvalidOperationException(
             "AsOf() was not translated by Hindsight. Enable Hindsight on the DbContext with "
@@ -294,7 +294,7 @@ public static class HindsightQueryableExtensions
 
     // Marker only: HindsightQueryExpressionInterceptor rewrites the FromTo(...) call before compilation.
     // Reaching this body means the interceptor is not in the pipeline.
-    private static IQueryable<TEntity> MarkFromTo<TEntity>(IQueryable<TEntity> source, DateTime fromUtc, DateTime toUtc)
+    private static IQueryable<TEntity> MarkFromTo<TEntity>(IQueryable<TEntity> source, DateTimeOffset fromUtc, DateTimeOffset toUtc)
         where TEntity : class
         => throw new InvalidOperationException(
             "FromTo() was not translated by Hindsight. Enable Hindsight on the DbContext with "
@@ -302,7 +302,7 @@ public static class HindsightQueryableExtensions
 
     // Marker only: HindsightQueryExpressionInterceptor rewrites the ContainedIn(...) call before compilation.
     // Reaching this body means the interceptor is not in the pipeline.
-    private static IQueryable<TEntity> MarkContainedIn<TEntity>(IQueryable<TEntity> source, DateTime fromUtc, DateTime toUtc)
+    private static IQueryable<TEntity> MarkContainedIn<TEntity>(IQueryable<TEntity> source, DateTimeOffset fromUtc, DateTimeOffset toUtc)
         where TEntity : class
         => throw new InvalidOperationException(
             "ContainedIn() was not translated by Hindsight. Enable Hindsight on the DbContext with "
@@ -335,7 +335,7 @@ public static class HindsightQueryableExtensions
 
         // Both bounds as member access on one captured object, not Expression.Constant: EF turns each
         // into a query parameter, so the compiled-query cache is shared across windows (as for AsOf).
-        var captured = Expression.Constant(new RangeParameter(from.UtcDateTime, to.UtcDateTime));
+        var captured = Expression.Constant(new RangeParameter(from.ToUniversalTime(), to.ToUniversalTime()));
 
         return source.Provider.CreateQuery<TEntity>(
             Expression.Call(
@@ -345,15 +345,15 @@ public static class HindsightQueryableExtensions
                 Expression.Property(captured, nameof(RangeParameter.ToUtc))));
     }
 
-    private sealed class AsOfParameter(DateTime asOfUtc)
+    private sealed class AsOfParameter(DateTimeOffset asOfUtc)
     {
-        public DateTime AsOfUtc { get; } = asOfUtc;
+        public DateTimeOffset AsOfUtc { get; } = asOfUtc;
     }
 
-    private sealed class RangeParameter(DateTime fromUtc, DateTime toUtc)
+    private sealed class RangeParameter(DateTimeOffset fromUtc, DateTimeOffset toUtc)
     {
-        public DateTime FromUtc { get; } = fromUtc;
+        public DateTimeOffset FromUtc { get; } = fromUtc;
 
-        public DateTime ToUtc { get; } = toUtc;
+        public DateTimeOffset ToUtc { get; } = toUtc;
     }
 }

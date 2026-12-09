@@ -34,9 +34,9 @@ source property's facets onto the history property, using only public APIs:
 `GetColumnType()`, `GetValueConverter()` / `GetProviderClrType()`, `GetMaxLength()`, `IsUnicode()`,
 `GetPrecision()` / `GetScale()`, and `GetValueComparer()`: a converted collection or mutable value
 otherwise gets EF Core's reference comparer on the history side, which logs warning 10620 at model build
-and compares history values by reference. A primitive collection also keeps its element type
-(`IConventionProperty.SetElementType`): the column type alone survives without it, but EF Core then treats the array
-as an opaque scalar, and a global query filter applied to history (`p.PartnerIds.Contains(id)`) does not translate.
+and compares history values by reference. The convention creates primitive collections with
+`IConventionTypeBaseBuilder.PrimitiveCollection` and passes the source's element CLR type. EF Core
+needs the element metadata to translate a global query filter such as `p.PartnerIds.Contains(id)`.
 With mirroring the EF model and the PostgreSQL catalog match the main
 table exactly for every case above, including a custom `ValueConverter`. These getters only return the
 configured values once the source entity is fully configured, so the convention must run at/after
@@ -561,85 +561,46 @@ Package `Hindsight.EntityFrameworkCore.PostgreSQL`, namespace `Hindsight`. `Chro
 
 ## D11. Versioning and release
 
-MinVer from git tags. A GitHub Release with tag `vX.Y.Z[-preview.N]` is the only path to nuget.org;
-publishing uses nuget.org Trusted Publishing (OIDC) behind a reviewed `nuget` environment — no API key is stored.
+MinVer derives the package version from the GitHub release tag. Publish a candidate as a prerelease
+with a tag such as `v11.0.0-rc.1`, then use `v11.0.0` for the stable release. Release Drafter accepts an
+exact prerelease version through its manual workflow. Publishing uses nuget.org Trusted Publishing
+(OIDC) behind a reviewed `nuget` environment.
 Package validation (`EnablePackageValidation`) and PublicAPI analyzers guard the public surface.
 
-**2.0 milestone tracking.** Whether `HistoryWriter.Trigger` becomes the default writer (see Open
-questions) is a decision reserved for a deliberate 2.0 release — it needs a major version bump and its
-own upgrade-guide migration note, not a patch. A GitHub milestone for 2.0 should carry this question so
-it isn't lost between now and whenever that release is actually cut.
+**Default writer milestone.** Track any proposed change to the default writer in a major release
+milestone (see Open questions). Such a change needs its own migration note in the upgrade guide.
 
-**Supported EF Core / Npgsql range: the 10.x line, not multi-targeted.** `Directory.Packages.props`
-pins a *floor* version (`Microsoft.EntityFrameworkCore.*` 10.0.4, `Npgsql.EntityFrameworkCore.PostgreSQL`
-10.0.1) — a bare version number in a NuGet dependency is a minimum, not an exact pin, so a consuming
-project that references a newer 10.x directly already unifies to that version. Hindsight itself stays
-single-targeted (`net10.0`): EF Core major versions are tied to a matching .NET version, and cross-major
-support (8.x/9.x/11.x) would need multi-targeted TFMs, `#if`-gated code and per-TFM `PublicAPI.*.txt` —
-out of scope, not requested.
+**Supported versions.** Hindsight 11.0 targets `net11.0` and supports the EF Core and Npgsql 11.x
+lines. `Directory.Packages.props` sets the EF Core floor at 11.0.1, the current stable patch at the
+time of the upgrade, and the Npgsql provider floor at 11.0.0. CI tests that pairing. Consumers can
+resolve newer 11.x versions. SQLite is used only to test provider rejection and follows the same
+EF Core floor.
 
-**Why 10.0.4 / 10.0.1, not the first 10.0.0 GA.** Checked against nuget.org: `Npgsql.EntityFrameworkCore.PostgreSQL`
-10.0.0 itself only needs `Microsoft.EntityFrameworkCore[.Relational] >= 10.0.0`, but every Npgsql patch
-after it (10.0.1, 10.0.2, 10.0.3) raised that to `>= 10.0.4` — so 10.0.0 is a narrow, quickly-abandoned
-pairing, and 10.0.4 is the actual floor the provider has stood behind since. Pinning higher than a
-provider's own declared floor (as the previous 10.0.12 / 10.0.3 pair did, with no version of Npgsql ever
-requiring more than 10.0.4) silently narrowed what the package claims to support without proving anything
-extra — the full test suite, including the D12/D13 integration tests, passes unchanged at 10.0.4 / 10.0.1.
-One side effect: `Microsoft.EntityFrameworkCore.Sqlite` (test-only, `HindsightOptionsExtensionTests`) had
-to drop to 10.0.4 in lockstep to avoid a `Microsoft.EntityFrameworkCore.Relational` downgrade conflict,
-which in turn pulls `SQLitePCLRaw.lib.e_sqlite3` 2.1.11 — a version with a known high-severity advisory
-(GHSA-2m69-gcr7-jv3q) that 10.0.12's graph didn't have. Pinned that one transitive package straight to
-the patched version via an explicit `PackageReference` in `Hindsight.Tests.csproj` (2.1.12 then, 3.53.3
-since #68), rather than raising the whole EF Core floor back up to dodge it — a test-only pin, so keeping
-it at the newest patched release costs nothing.
+The .NET 11 requirement is a breaking change. Package validation keeps the 1.4.3 baseline and
+records the targeted removal of `net10.0` in `CompatibilitySuppressions.xml`. The shipped public
+API remains guarded by the PublicAPI analyzer. The bundled HDST001 analyzer targets
+`netstandard2.0` and uses Roslyn 5.12, the compiler in the minimum .NET 11 SDK.
+MinVer uses 11.0 as the version floor for builds ahead of the first 11.0 tag.
 
-**The floor moves deliberately, never by a dependency bump.** Dependabot's `efcore` group proposed Npgsql
-10.0.1 → 10.0.3 as a routine patch bump and it was merged in #68 (2026-09-16), raising the floor without
-touching this entry — exactly the silent narrowing this decision rejects, since no 10.0.x release of Npgsql
-needs more than EF Core 10.0.4 and nothing in the suite needs 10.0.3. Restored to 10.0.1 (full suite green
-at 10.0.4 / 10.0.1, verified 2026-09-17), and `Microsoft.EntityFrameworkCore*` / `Npgsql*` now sit in
-dependabot's `ignore` list in `.github/dependabot.yml`: a floor is not "latest", so it moves only by an
-edit to this entry that says why. Proving the package still works against newer stable 10.x is the
-`efcore-compat` canary's job, not the pin's.
+**How the floors are maintained.** Dependabot leaves the EF Core and Npgsql floor pins alone.
+When the supported floor changes, update this decision and explain why. CI tests the pinned
+versions on every pull request. The weekly stable canary (`efcore-compat.yml`) floats to `11.*`
+and opens an `efcore-compat` issue if the latest 11.x combination fails.
 
-What the floor-pin approach cannot prove on its own is that a *newer* stable 10.x release doesn't break
-the query-translation hook (D12) or the migrations decorator (D13); the weekly `efcore-compat.yml` canary
-floats to `10.*` and runs the full test suite against it, non-blocking, opening an issue labelled
-`efcore-compat` on failure — same shape as `efcore-preview.yml`, which does the same for the next *major*
-(currently `11.0.0-*` prerelease). The *floor* side doesn't need a separate canary: it's what `ci.yml`
-already builds and tests on every push, since it's simply what's pinned.
+**How the preview canary works.** `efcore-preview.yml` targets `12.0.0-*` on `net12.0`. The weekly
+run waits for a matching Npgsql version on NuGet. The workflow installs a preview SDK and rewrites
+`global.json` to the exact installed version and `Directory.Build.props` to the next TFM in its
+checkout. It maps Microsoft and System packages to NuGet and the dnceng feed so restore can resolve
+the EF Core previews and their dependencies. Failures are non-blocking and reported under
+`efcore-preview`.
 
-**How the canaries float, and why the opt-in isn't committed.** Central Package Management rejects a
-floating `PackageVersion` with NU1011 unless `CentralPackageFloatingVersionsEnabled` is set. Each canary
-injects that property into its *checked-out* `Directory.Packages.props`, in the same step that rewrites
-the versions — it is deliberately absent from the committed file, so a floating pin written by a human
-still fails `ci.yml` restore, which is the behavior this section's exact floors want. Each rewrite step
-also asserts afterwards that it actually changed something: a canary that silently tested the pinned
-floor would be a green light proving nothing, which is how both canaries spent their first months
-(`#60`, `#73` — every run since they were added died at restore on NU1011, so neither had ever produced
-a compatibility signal).
-
-**The preview canary also moves the TFM and the SDK, because an EF Core major is a .NET major.**
-`Microsoft.EntityFrameworkCore.* 11.0.0-*` and `Npgsql.EntityFrameworkCore.PostgreSQL 11.0.0-*` ship
-`net11.0`-only assets, so floating the versions on a `net10.0` build can only ever fail at restore with
-NU1202 — testing the next major means building against the next major's framework. `efcore-preview.yml`
-therefore also rewrites the root `Directory.Build.props` `<TargetFramework>` and relaxes `global.json`
-to a prerelease SDK of the matching band, both in the checkout only. This is not multi-targeting and does
-not change the position above: `master`, the package and its `PublicAPI.*.txt` stay single-targeted
-`net10.0`. The canary is a throwaway "would the next major work at all" probe whose only output is an
-issue; the `target_framework` / `sdk_version` dispatch inputs move it to 12 when the time comes. That
-canary also needs NuGet package source mapping, since it adds the dnceng feed and CPM turns a second
-unmapped source into NU1507 — an error here, under `TreatWarningsAsErrors`.
-
-Revisit if: `efcore-compat` fires and the fix is to raise the floor pin (update it here with the new
-floor and why); a user needs Npgsql exactly 10.0.0 (would mean splitting the EF Core floor down to
-10.0.0 too, only for that one pairing); or `SQLitePCLRaw.lib.e_sqlite3` needs bumping again for a future
-advisory.
+Both canaries enable `CentralPackageFloatingVersionsEnabled` only in their temporary checkouts
+and verify the package-version rewrite before running restore.
 
 ## D12. `AsOf` / `AllVersions` translate by query-root replacement — resolved by spike, 2026-09-10
 
 `queryable.AsOf(at)` is a marker method. A public `IQueryExpressionInterceptor.QueryCompilationStarting`
-hook (EF Core 10, no `*.Internal`) rewrites the source entity's query root into
+hook rewrites the source entity's query root into
 `historyRoot.Where(valid_from <= @asOf && valid_to > @asOf).Select(h => new Policy { ... }).AsNoTracking()`
 over the property-bag history entity type, found via the `Hindsight:HistoryEntityType` annotation.
 The instant is a closure member access, not `Expression.Constant`, so EF parameterises it and the
@@ -671,7 +632,7 @@ with a `tstzrange` overlap / containment predicate added — see D18.
 builds `context.Set<TEntity>()` + a `MarkHistory` marker and lets the same hook rewrite it. The
 history source has **no filter at all** and is ordered
 `OrderByDescending(valid_from).ThenByDescending(history_id)`; the projection is a nested member-init
-`h => new Version<TEntity> { Entity = new TEntity { … }, ValidFrom = (DateTimeOffset)…, ValidTo = …,
+`h => new Version<TEntity> { Entity = new TEntity { … }, ValidFrom = …, ValidTo = …,
 Operation = (VersionOperation)…, ChangedBy = …, … }`, then `AsNoTracking()`. Every guard (first
 operator, non-temporal, `Include`, `AsTracking`, `ExecuteUpdate`/`ExecuteDelete`, TPH, unsupported nested members)
 and `BuildBindings` for the inner entity are shared with `AsOf` / `AllVersions` in
@@ -684,11 +645,10 @@ and `BuildBindings` for the inner entity are shared with `AsOf` / `AllVersions` 
   separates two rows written in one transaction (the delete's "close previous version" `UPDATE`
   keeps its row's `valid_from`, the tombstone `INSERT` gets a fresh `history_id`), so it makes the
   order a stable total order for interval assertions in tests.
-- **`ValidFrom` / `ValidTo` are `DateTimeOffset`.** The history columns are `timestamptz` mapped as
-  `DateTime` (UTC); the projection casts with `(DateTimeOffset)`, which EF translates as
-  `p.valid_from::timestamptz`. The open version's `valid_to` is `'infinity'`, which Npgsql surfaces
-  as `DateTimeOffset.MaxValue`; `Version<T>.IsCurrent` is `ValidTo == DateTimeOffset.MaxValue` — no
-  magic `null` (D5). `Operation` is a new public `enum VersionOperation : short { Insert = 1,
+- **`ValidFrom` / `ValidTo` are `DateTimeOffset`.** Npgsql reads the `timestamptz` columns directly
+  into UTC offsets. This preserves PostgreSQL's `'infinity'` as `DateTimeOffset.MaxValue` when EF Core
+  11 materializes projected periods, so `Version<T>.IsCurrent` still identifies the open version (D5).
+  Query arguments are normalized to offset zero. `Operation` is a public `enum VersionOperation : short { Insert = 1,
   Update = 2, Delete = 3 }` (mirrors the internal `HistoryOperation`; kept separate so the writer
   enum stays internal).
 
@@ -1217,8 +1177,8 @@ projection, `AsNoTracking()`, save-back tag (D7) and every guard (first operator
   nothing) and kept for one shape.
 - **Order `valid_from DESC`**, baked in exactly like `AllVersions`; a caller `OrderBy` replaces it.
 - **Written on `tstzrange(valid_from, valid_to)` so the D14 GiST index applies.** Plain column
-  comparisons cannot use an expression index. Npgsql does not translate `new NpgsqlRange<DateTime>(col,
-  col)`, so Hindsight maps an internal stub `PeriodRangeFunction.TstzRange(DateTime, DateTime)` to the
+  comparisons cannot use an expression index. Npgsql does not translate `new NpgsqlRange<DateTimeOffset>(col,
+  col)`, so Hindsight maps an internal stub `PeriodRangeFunction.TstzRange(DateTimeOffset, DateTimeOffset)` to the
   built-in function with the public `HasDbFunction(...).HasName("tstzrange").IsBuiltIn()` — registered
   by `PeriodRangeFunctionConvention` (an `IModelInitializedConvention`) on every Hindsight model — and
   applies Npgsql's public `NpgsqlRangeDbFunctionsExtensions.Overlaps` / `ContainedBy`. No EF Core or
@@ -1383,7 +1343,7 @@ errors, which would allow an `InvalidOperationException` consistently.
 
 ## Open questions (resolve in the spike, then move up)
 
-### Should `HistoryWriter.Trigger` become the default in v2.0? — opened 2026-09-12
+### Should `HistoryWriter.Trigger` become the default in a future major release? — opened 2026-09-12
 
 Not decided. `HistoryWriter.Interceptor` is `= 0` and therefore what `UseHindsight()` gives a caller
 who never calls `UseHistoryWriter(...)` — see `Infrastructure/HindsightOptionsExtension.cs`. D3
@@ -1407,19 +1367,18 @@ For those callers, `Trigger` is not just non-default, it is unusable, and a defa
 role can't execute) for anyone in that position who upgrades without reading the release notes.
 
 **The migration path this needs, if we do it.** Flipping the default is a breaking behavior change
-(D11: MinVer semver from git tags), and it is not just a code default — an existing 1.x user who
-upgrades to 2.0 with no explicit `UseHistoryWriter(...)` call would silently: (a) start getting
+(D11: MinVer semver from git tags). An existing user who upgrades to a version with the new default
+and has no explicit `UseHistoryWriter(...)` call would silently (a) start getting
 `now()` timestamps instead of `TimeProvider` ones (breaks any test or code that reasoned about
 injected time), and (b) get trigger DDL — `CREATE FUNCTION` / `CREATE TRIGGER` — injected into their
 *next* `dotnet ef migrations add`, which they did not ask for and which may fail outright if their
 migration role lacks the privilege. A bare "default changed" line in the release notes is not enough.
-The 2.0 upgrade guide (`docs/reference/upgrading.md`) needs its own migration-path section spelling out, roughly: "2.0 changes the
-default `HistoryWriter` from `Interceptor` to `Trigger`. If you never called `UseHistoryWriter(...)`
+The upgrade guide (`docs/reference/upgrading.md`) needs a section explaining the change. "This release
+changes the default `HistoryWriter` from `Interceptor` to `Trigger`. If you never called `UseHistoryWriter(...)`
 explicitly, upgrading will change your history's timestamp source from `TimeProvider` to `now()` and
 add trigger DDL to your next migration. If you need to defer this — including if your database role
 cannot create functions or triggers — pin `UseHistoryWriter(HistoryWriter.Interceptor)` explicitly
-before upgrading, which keeps 1.x behavior unchanged."
+before upgrading."
 
-**What would make us revisit/resolve this:** a decision, before a 2.0 milestone is cut, on whether the
-default flips (see D11 — a 2.0 milestone should track this so it isn't decided by drive-by PR); if it
-does, the upgrade guide above ships in the same release, not after.
+Revisit when a major release milestone explicitly includes the default writer decision (D11). If the
+default changes, ship the upgrade guide in the same release.

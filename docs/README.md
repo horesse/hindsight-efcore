@@ -8,6 +8,9 @@ page, meaning audience, tone and structure, is in [`.claude/rules/docs.md`](../.
 
 Needs Node.js 22 or later.
 
+The Vite override in `package.json` keeps VitePress 1 on a patched Vite release. Check the
+override when updating VitePress.
+
 ```bash
 cd docs
 npm ci

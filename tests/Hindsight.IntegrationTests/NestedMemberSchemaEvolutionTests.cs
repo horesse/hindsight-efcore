@@ -164,6 +164,8 @@ public sealed class NestedMemberSchemaEvolutionTests(PostgresFixture postgres)
 
         public Assembly Assembly => typeof(StubMigrationsAssembly).Assembly;
 
+        public void AddMigrations(Assembly additionalMigrationsAssembly) => throw new NotSupportedException();
+
         public string? FindMigrationId(string nameOrId) => null;
 
         public Migration CreateMigration(TypeInfo migrationClass, string activeProvider)

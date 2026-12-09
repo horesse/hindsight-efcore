@@ -56,7 +56,7 @@ internal sealed class HistoryQueryRootRewriter(IModel model) : ExpressionVisitor
         .Single(m => m.Name == nameof(EntityFrameworkQueryableExtensions.AsNoTracking)
             && m.GetParameters().Length == 1);
 
-    // Public Npgsql range operators (NpgsqlRangeDbFunctionsExtensions), closed over DateTime: && and <@.
+    // Public Npgsql range operators (NpgsqlRangeDbFunctionsExtensions), closed over DateTimeOffset: && and <@.
     private static readonly MethodInfo _rangeOverlaps = RangeOperator(nameof(NpgsqlRangeDbFunctionsExtensions.Overlaps));
 
     private static readonly MethodInfo _rangeContainedBy = RangeOperator(nameof(NpgsqlRangeDbFunctionsExtensions.ContainedBy));
@@ -239,8 +239,8 @@ internal sealed class HistoryQueryRootRewriter(IModel model) : ExpressionVisitor
     // h => new Version<TEntity>
     // {
     //     Entity = new TEntity { ... },
-    //     ValidFrom = (DateTimeOffset)EF.Property<DateTime>(h, "valid_from"),
-    //     ValidTo = (DateTimeOffset)EF.Property<DateTime>(h, "valid_to"),
+    //     ValidFrom = EF.Property<DateTimeOffset>(h, "valid_from"),
+    //     ValidTo = EF.Property<DateTimeOffset>(h, "valid_to"),
     //     Operation = (VersionOperation)EF.Property<short>(h, "operation"),
     //     ChangedBy = EF.Property<string>(h, "changed_by"), ... Extra = EF.Property<string>(h, "extra"),
     //     DbSessionUser = EF.Property<string>(h, "db_session_user"), // only when the history entity type has the column
@@ -258,14 +258,11 @@ internal sealed class HistoryQueryRootRewriter(IModel model) : ExpressionVisitor
         MemberBinding Bind(string member, Expression value)
             => Expression.Bind(versionClrType.GetProperty(member)!, value);
 
-        Expression ToDateTimeOffset(string column)
-            => Expression.Convert(Property(bag, typeof(DateTime), column), typeof(DateTimeOffset));
-
         var bindings = new List<MemberBinding>
         {
             Bind(nameof(Version<object>.Entity), entityInit),
-            Bind(nameof(Version<object>.ValidFrom), ToDateTimeOffset(periodStart)),
-            Bind(nameof(Version<object>.ValidTo), ToDateTimeOffset(periodEnd)),
+            Bind(nameof(Version<object>.ValidFrom), Property(bag, typeof(DateTimeOffset), periodStart)),
+            Bind(nameof(Version<object>.ValidTo), Property(bag, typeof(DateTimeOffset), periodEnd)),
             Bind(
                 nameof(Version<object>.Operation),
                 Expression.Convert(
@@ -285,19 +282,19 @@ internal sealed class HistoryQueryRootRewriter(IModel model) : ExpressionVisitor
         return (versionClrType, Expression.MemberInit(Expression.New(versionClrType), bindings));
     }
 
-    // history.Where(EF.Property<DateTime>(h, "valid_from") <= @asOf && EF.Property<DateTime>(h, "valid_to") > @asOf)
+    // history.Where(EF.Property<DateTimeOffset>(h, "valid_from") <= @asOf && EF.Property<DateTimeOffset>(h, "valid_to") > @asOf)
     private static MethodCallExpression AsOfSource(
         EntityQueryRootExpression historyRoot,
         Type bagType,
         string periodStart,
         string periodEnd,
-        Expression asOfUtc, // DateTime, member access on a captured object -> EF query parameter
+        Expression asOfUtc, // DateTimeOffset, member access on a captured object -> EF query parameter
         Expression? retentionGuard)
     {
         var param = Expression.Parameter(bagType, "h");
         Expression body = Expression.AndAlso(
-            Expression.LessThanOrEqual(Property(param, typeof(DateTime), periodStart), asOfUtc),
-            Expression.GreaterThan(Property(param, typeof(DateTime), periodEnd), asOfUtc));
+            Expression.LessThanOrEqual(Property(param, typeof(DateTimeOffset), periodStart), asOfUtc),
+            Expression.GreaterThan(Property(param, typeof(DateTimeOffset), periodEnd), asOfUtc));
         if (retentionGuard is not null)
         {
             body = Expression.AndAlso(body, retentionGuard);
@@ -309,7 +306,7 @@ internal sealed class HistoryQueryRootRewriter(IModel model) : ExpressionVisitor
             _queryableWhere.MakeGenericMethod(bagType), historyRoot, Expression.Quote(predicate));
     }
 
-    // history.Where(EF.Property<short>(h, "operation") != 3).OrderByDescending(h => EF.Property<DateTime>(h, "valid_from"))
+    // history.Where(EF.Property<short>(h, "operation") != 3).OrderByDescending(h => EF.Property<DateTimeOffset>(h, "valid_from"))
     //
     // FromTo / ContainedIn (DESIGN.md D18) are the same source with a period-range predicate added to the
     // Where: TstzRange(valid_from, valid_to).Overlaps / .ContainedBy(TstzRange(@from, @to)), which EF
@@ -333,8 +330,8 @@ internal sealed class HistoryQueryRootRewriter(IModel model) : ExpressionVisitor
         {
             var versionPeriod = Expression.Call(
                 PeriodRangeFunction.Method,
-                Property(filterParam, typeof(DateTime), periodStart),
-                Property(filterParam, typeof(DateTime), periodEnd));
+                Property(filterParam, typeof(DateTimeOffset), periodStart),
+                Property(filterParam, typeof(DateTimeOffset), periodEnd));
             var window = Expression.Call(PeriodRangeFunction.Method, fromUtc, toUtc);
             filter = Expression.AndAlso(filter, Expression.Call(rangeOperator, versionPeriod, window));
         }
@@ -350,15 +347,15 @@ internal sealed class HistoryQueryRootRewriter(IModel model) : ExpressionVisitor
             Expression.Quote(Expression.Lambda(filter, filterParam)));
 
         var orderParam = Expression.Parameter(bagType, "h");
-        var validFrom = Expression.Lambda(Property(orderParam, typeof(DateTime), periodStart), orderParam);
+        var validFrom = Expression.Lambda(Property(orderParam, typeof(DateTimeOffset), periodStart), orderParam);
 
         return Expression.Call(
-            _queryableOrderByDescending.MakeGenericMethod(bagType, typeof(DateTime)),
+            _queryableOrderByDescending.MakeGenericMethod(bagType, typeof(DateTimeOffset)),
             filtered,
             Expression.Quote(validFrom));
     }
 
-    // history.OrderByDescending(h => EF.Property<DateTime>(h, "valid_from"))
+    // history.OrderByDescending(h => EF.Property<DateTimeOffset>(h, "valid_from"))
     //        .ThenByDescending(h => EF.Property<long>(h, "history_id"))
     // No filter: History<T>() returns every stored row, tombstone included — it is the delete audit
     // (DESIGN.md D5). history_id is the identity surrogate key, so the secondary sort is a stable
@@ -369,9 +366,9 @@ internal sealed class HistoryQueryRootRewriter(IModel model) : ExpressionVisitor
         string periodStart)
     {
         var orderParam = Expression.Parameter(bagType, "h");
-        var validFrom = Expression.Lambda(Property(orderParam, typeof(DateTime), periodStart), orderParam);
+        var validFrom = Expression.Lambda(Property(orderParam, typeof(DateTimeOffset), periodStart), orderParam);
         var ordered = Expression.Call(
-            _queryableOrderByDescending.MakeGenericMethod(bagType, typeof(DateTime)),
+            _queryableOrderByDescending.MakeGenericMethod(bagType, typeof(DateTimeOffset)),
             historyRoot,
             Expression.Quote(validFrom));
 
@@ -541,7 +538,7 @@ internal sealed class HistoryQueryRootRewriter(IModel model) : ExpressionVisitor
                 && m.GetParameters().Length == 2
                 && m.GetParameters().All(p => p.ParameterType.IsGenericType
                     && p.ParameterType.GetGenericTypeDefinition() == typeof(NpgsqlRange<>)))
-            .MakeGenericMethod(typeof(DateTime));
+            .MakeGenericMethod(typeof(DateTimeOffset));
 
     private enum HistoryReadKind
     {

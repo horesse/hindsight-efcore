@@ -1,6 +1,6 @@
 # CLAUDE.md — Hindsight
 
-System-versioned temporal entities for EF Core 10 on PostgreSQL. History tables are property-bag
+System-versioned temporal entities for EF Core 11 on PostgreSQL. History tables are property-bag
 entity types in the EF model (so migrations see them), history is written either by a
 `SaveChangesInterceptor` or by a migration-generated plpgsql trigger, and `AsOf()` is LINQ over the
 history table. Read `DESIGN.md` before touching anything non-trivial — it is the source of truth for
@@ -69,7 +69,7 @@ DESIGN.md                                       decisions D1–D18 + open questi
 
 ## Conventions
 
-- C# 14, nullable, `AnalysisLevel latest-recommended`, warnings as errors. Don't add `#pragma`
+- C# 15, nullable, `AnalysisLevel latest-recommended`, warnings as errors. Don't add `#pragma`
   or `NoWarn` to make a warning go away; fix it or explain why suppression is right in a comment.
 - File-scoped namespaces, `_camelCase` private fields, `Async` suffix, primary constructors where
   they don't hurt readability.

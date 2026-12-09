@@ -11,7 +11,7 @@ body:
     attributes:
       label: Versions
       description: Hindsight / EF Core / Npgsql.EntityFrameworkCore.PostgreSQL / PostgreSQL server
-      placeholder: "0.1.0-preview.1 / 10.0.12 / 10.0.3 / 17.2"
+      placeholder: "2.0.0 / 11.0.1 / 11.0.0 / 17.2"
     validations:
       required: true
   - type: dropdown

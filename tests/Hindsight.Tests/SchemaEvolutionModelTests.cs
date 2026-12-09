@@ -301,7 +301,7 @@ public sealed class SchemaEvolutionModelTests
         var index = Assert.Single(history.GetIndexes());
         Assert.Equal(
             ["TenantId", "Id", "valid_from"],
-            index.Properties.Select(p => p.GetColumnName()));
+            index.Properties.Cast<IProperty>().Select(p => p.GetColumnName()));
     }
 
     [Fact]
@@ -430,6 +430,8 @@ public sealed class SchemaEvolutionModelTests
         public ModelSnapshot? ModelSnapshot => Current.Value;
 
         public Assembly Assembly => typeof(StubMigrationsAssembly).Assembly;
+
+        public void AddMigrations(Assembly additionalMigrationsAssembly) => throw new NotSupportedException();
 
         public string? FindMigrationId(string nameOrId) => null;
 

@@ -24,6 +24,9 @@ dotnet add package Hindsight.EntityFrameworkCore.PostgreSQL
 
 <<< @/snippets/GettingStarted.cs#register
 
+Npgsql 11 targets PostgreSQL 16 by default. For PostgreSQL 14 or 15, set the server version in
+`UseNpgsql`, for example with `SetPostgresVersion(14, 0)`.
+
 `UseHindsight` adds a history table to the model for every temporal entity and installs the *history
 writer* that fills it. `HistoryWriter.Trigger` writes history with a database trigger, which also
 catches changes that bypass `SaveChanges`. It is the recommended writer; see

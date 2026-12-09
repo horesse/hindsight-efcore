@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- .NET SDK 10 (see `global.json`)
+- .NET SDK 11 (see `global.json`)
 - Docker — integration tests run PostgreSQL via Testcontainers
 - Node.js 22 or later — only for the documentation site
 
@@ -51,12 +51,12 @@ creates its own database on it. Not run in CI — it is manual, and the numbers 
 
 1. Open the draft release Release Drafter keeps up to date from merged PR titles. Check its notes read
    well for users, and add an upgrade note if `docs/reference/upgrading.md` gained a section for this
-   version.
-2. Publish it with tag `vX.Y.Z` (or `vX.Y.Z-preview.N`). The `Release` workflow builds, tests, packs,
-   waits for approval on the `nuget` environment and pushes to nuget.org via Trusted Publishing (OIDC,
-   no stored API key). The tag is the version — MinVer reads it. For a stable tag it then publishes the
-   documentation as version `X.Y` (a patch release republishes its minor); previews are documented by
-   `nightly` only.
+   version. For an exact version, run **Release Drafter** manually on `master` and set `version`.
+   Set `11.0.0-rc.1` for the first 11.0 candidate.
+2. Publish a candidate as a GitHub pre-release with tag `vX.Y.Z-rc.N`. Publish a stable release with
+   tag `vX.Y.Z`. After approval in the `nuget` environment, the `Release` workflow builds, tests,
+   packs and pushes to nuget.org via Trusted Publishing (OIDC). MinVer reads the version from the
+   tag. Stable releases publish the documentation as version `X.Y`. Candidates use `nightly`.
 3. **Immediately after the release publishes** (same day, before any other PR merges — do not defer
    this): move every entry from `PublicAPI.Unshipped.txt` into `PublicAPI.Shipped.txt` and commit
    directly to `master`. Until this happens, `PublicApiAnalyzers` cannot distinguish "new API for the

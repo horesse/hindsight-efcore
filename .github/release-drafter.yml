@@ -1,5 +1,5 @@
 # Release Drafter keeps a draft GitHub Release up to date from merged PRs.
-# The tag/version is still chosen by hand when publishing (MinVer reads the tag).
+# A manual workflow run can set an exact draft version. MinVer reads the published tag.
 #
 # Schema: release-drafter v7 (https://github.com/release-drafter/release-drafter/pull/1558).
 # Labels moved from `categories[*].labels` into `categories[*].when`, `exclude-labels` became a
@@ -12,7 +12,7 @@
 name-template: "v$RESOLVED_VERSION"
 tag-template: "v$RESOLVED_VERSION"
 prerelease: true
-prerelease-identifier: preview
+prerelease-identifier: rc
 
 categories:
   # Dropped from the notes entirely, before anything is categorised or counted for the version bump.
@@ -20,7 +20,7 @@ categories:
     when:
       label: "skip-changelog"
 
-  # `breaking` is what resolves a major bump - the only path to a 2.0 release note.
+  # A breaking change resolves to a major bump.
   - title: "⚠️ Breaking changes"
     semver-increment: "major"
     when:

@@ -61,7 +61,7 @@ The complete list is in [Limitations](/reference/limitations).
 
 ## Requirements
 
-- .NET 10 and EF Core 10 with `Npgsql.EntityFrameworkCore.PostgreSQL`.
+- .NET 11 and EF Core 11 with `Npgsql.EntityFrameworkCore.PostgreSQL` 11.
 - PostgreSQL 14 or later, and a regular database user. No superuser, no extensions.
 
 Continue with [Getting started](/introduction/getting-started).

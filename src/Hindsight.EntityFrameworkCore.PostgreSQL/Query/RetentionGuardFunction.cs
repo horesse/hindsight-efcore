@@ -18,7 +18,7 @@ internal static class RetentionGuardFunction
 
     // Translation only: the query rewriter puts calls to it into expression trees that EF translates.
     // Reaching this body means the expression was evaluated on the client.
-    public static bool IsRetained(string historyEntity, DateTime at)
+    public static bool IsRetained(string historyEntity, DateTimeOffset at)
         => throw new InvalidOperationException(
             "RetentionGuardFunction.IsRetained is only translated to SQL inside a Hindsight historical query. "
             + "This is a bug in Hindsight.");

@@ -269,7 +269,7 @@ public sealed class PartitionedHistoryTests(PostgresFixture postgres17, Postgres
         var clockStart = start ?? DateTimeOffset.UtcNow.AddDays(-1);
         var time = new MutableTimeProvider(new DateTimeOffset(clockStart.Year, clockStart.Month, clockStart.Day, clockStart.Hour, 0, 0, TimeSpan.Zero));
 
-        var h = new Harness(cs, writer, time);
+        var h = new Harness(cs, writer, time, major);
         await h.Db.Database.EnsureCreatedAsync(Ct);
         return h;
     }
@@ -281,12 +281,14 @@ public sealed class PartitionedHistoryTests(PostgresFixture postgres17, Postgres
     {
         private readonly HistoryWriter _writer;
         private readonly MutableTimeProvider _time;
+        private readonly int _postgresMajor;
 
-        public Harness(string connectionString, HistoryWriter writer, MutableTimeProvider time)
+        public Harness(string connectionString, HistoryWriter writer, MutableTimeProvider time, int postgresMajor)
         {
             ConnectionString = connectionString;
             _writer = writer;
             _time = time;
+            _postgresMajor = postgresMajor;
             Db = NewContext();
         }
 
@@ -298,7 +300,7 @@ public sealed class PartitionedHistoryTests(PostgresFixture postgres17, Postgres
 
         public PolicyContext NewContext()
             => new(new DbContextOptionsBuilder<PolicyContext>()
-                .UseNpgsql(ConnectionString)
+                .UseNpgsql(ConnectionString, options => options.SetPostgresVersion(_postgresMajor, 0))
                 .EnableServiceProviderCaching(false)
                 .UseApplicationServiceProvider(new SingleServiceProvider(typeof(TimeProvider), _time))
                 .UseHindsight(hb => hb.UseHistoryWriter(_writer))

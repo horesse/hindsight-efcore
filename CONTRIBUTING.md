@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- .NET SDK 10 (see `global.json`)
+- .NET SDK 11 (see `global.json`)
 - Docker — integration tests run PostgreSQL via Testcontainers
 - Node.js 22 or later — only for the documentation site
 

@@ -38,4 +38,4 @@ features:
 
 <<< @/snippets/Overview.cs#overview
 
-Requires .NET 10, EF Core 10 with the Npgsql provider, and PostgreSQL 14 or later.
+Requires .NET 11, EF Core 11 with the Npgsql 11 provider, and PostgreSQL 14 or later.

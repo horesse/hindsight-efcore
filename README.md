@@ -1,6 +1,6 @@
 # Hindsight
 
-**System-versioned temporal entities for EF Core 10 on PostgreSQL.**
+**System-versioned temporal entities for EF Core 11 on PostgreSQL.**
 No database extensions, no superuser, history lives in your migrations, and the change context
 (who / why / correlation id) comes from the application.
 
@@ -58,8 +58,9 @@ var audit = await db.History<Policy>()
 dotnet add package Hindsight.EntityFrameworkCore.PostgreSQL
 ```
 
-Requires .NET 10, EF Core 10 and PostgreSQL 14 or later — a regular database user, no superuser, no
-extensions.
+Requires .NET 11, EF Core 11 with the Npgsql 11 provider, and PostgreSQL 14 or later. A regular
+database user can use Hindsight without superuser access or extensions. For PostgreSQL 14 or 15,
+set the server version explicitly in `UseNpgsql`.
 
 ```csharp
 protected override void OnModelCreating(ModelBuilder b)

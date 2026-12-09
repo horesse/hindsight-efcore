@@ -94,7 +94,7 @@ public sealed class HistoryEntityTypeConventionTests
 
         var index = Assert.Single(model.HistoryEntityType(typeof(Policy)).GetIndexes());
 
-        Assert.Equal(["Id", "valid_from"], index.Properties.Select(p => p.GetColumnName()));
+        Assert.Equal(["Id", "valid_from"], index.Properties.Cast<IProperty>().Select(p => p.GetColumnName()));
         Assert.Equal([false, true], index.IsDescending!);
     }
 

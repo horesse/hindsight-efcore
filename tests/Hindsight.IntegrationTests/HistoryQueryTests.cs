@@ -52,6 +52,11 @@ public sealed class HistoryQueryTests(PostgresFixture postgres)
 
         Assert.True(versions[0].IsCurrent);
         Assert.Equal(DateTimeOffset.MaxValue, versions[0].ValidTo);
+        Assert.All(versions, version =>
+        {
+            Assert.Equal(TimeSpan.Zero, version.ValidFrom.Offset);
+            Assert.Equal(TimeSpan.Zero, version.ValidTo.Offset);
+        });
         Assert.All(versions.Skip(1), v => Assert.False(v.IsCurrent));
     }
 

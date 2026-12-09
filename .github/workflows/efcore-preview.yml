@@ -4,9 +4,9 @@ name: EF Core preview canary
 # (and EF Core daily builds from the dotnet-eng feed). Hindsight rides close to EF Core's public
 # extension points; this is how we learn about a break before users do.
 #
-# An EF Core major is tied to a matching .NET major: the 11.0.0-* packages target net11.0 only, so this
-# canary also moves the SDK and the repo's TargetFramework to 11 for the duration of the run. Those
-# rewrites live in the checked-out copy only - master stays net10.0 / single-targeted (DESIGN.md D11).
+# An EF Core major is tied to a matching .NET major: the 12.0.0-* packages target net12.0 only, so this
+# canary also moves the SDK and the repo's TargetFramework to 12 for the duration of the run. Those
+# rewrites live in the checked-out copy only - master stays net11.0 / single-targeted (DESIGN.md D11).
 #
 # Failure opens (or updates) one issue labelled `efcore-preview`. It never blocks PRs.
 
@@ -17,15 +17,15 @@ on:
     inputs:
       version_pattern:
         description: "Floating version for Microsoft.EntityFrameworkCore.* and Npgsql.EntityFrameworkCore.PostgreSQL"
-        default: "11.0.0-*"
+        default: "12.0.0-*"
         required: true
       target_framework:
         description: "TargetFramework to build the next major against (must match the EF Core major)"
-        default: "net11.0"
+        default: "net12.0"
         required: true
       sdk_version:
         description: ".NET SDK feature band to install for that TargetFramework"
-        default: "11.0.x"
+        default: "12.0.x"
         required: true
 
 permissions:
@@ -35,19 +35,37 @@ permissions:
 env:
   DOTNET_NOLOGO: true
   DOTNET_CLI_TELEMETRY_OPTOUT: true
-  VERSION_PATTERN: ${{ github.event.inputs.version_pattern || '11.0.0-*' }}
-  TARGET_FRAMEWORK: ${{ github.event.inputs.target_framework || 'net11.0' }}
-  SDK_VERSION: ${{ github.event.inputs.sdk_version || '11.0.x' }}
+  VERSION_PATTERN: ${{ github.event.inputs.version_pattern || '12.0.0-*' }}
+  TARGET_FRAMEWORK: ${{ github.event.inputs.target_framework || 'net12.0' }}
+  SDK_VERSION: ${{ github.event.inputs.sdk_version || '12.0.x' }}
 
 jobs:
+  availability:
+    runs-on: ubuntu-latest
+    outputs:
+      available: ${{ steps.provider.outputs.available }}
+    steps:
+      - name: Check for an Npgsql preview on NuGet
+        id: provider
+        run: |
+          set -euo pipefail
+          version="${VERSION_PATTERN%-\*}"
+          curl --fail --silent --show-error --retry 3 \
+            https://api.nuget.org/v3-flatcontainer/npgsql.entityframeworkcore.postgresql/index.json \
+            | jq -r --arg version "$version" \
+              '"available=" + (any(.versions[]; . == $version or startswith($version + "-")) | tostring)' \
+            >> "$GITHUB_OUTPUT"
+
   canary:
+    needs: availability
+    if: github.event_name == 'workflow_dispatch' || needs.availability.outputs.available == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0 # MinVer needs tags and history
 
-      # Deliberately not global-json-file: the committed global.json pins the 10.0.100 band and forbids
+      # Deliberately not global-json-file: the committed global.json pins the 11.0.100 band and forbids
       # prereleases, which is the whole point of it on master.
       - uses: actions/setup-dotnet@v6
         id: sdk
@@ -62,8 +80,7 @@ jobs:
           set -euo pipefail
 
           # The exact version setup-dotnet installed, not the band: a prerelease sorts *below* its own
-          # release, so asking for "11.0.100" can never roll forward onto "11.0.100-rc.1.x" and the
-          # build dies with "A compatible .NET SDK was not found" even though the SDK is right there.
+          # release. Using the installed prerelease version lets global.json resolve it.
           [ -n "$RESOLVED_SDK" ] \
             || { echo "::error::setup-dotnet reported no installed version for ${SDK_VERSION}."; exit 1; }
           jq --arg v "$RESOLVED_SDK" '.sdk = {version: $v, rollForward: "latestFeature", allowPrerelease: true}' \
@@ -74,9 +91,9 @@ jobs:
 
           # One <TargetFramework> in the root Directory.Build.props drives every project except the
           # Roslyn analyzer, which pins netstandard2.0 in its own csproj and must stay there.
-          grep -qF "<TargetFramework>net10.0</TargetFramework>" Directory.Build.props \
-            || { echo "::error file=Directory.Build.props::No <TargetFramework>net10.0</TargetFramework> to retarget - update this workflow."; exit 1; }
-          sed -i "s#<TargetFramework>net10.0</TargetFramework>#<TargetFramework>${TARGET_FRAMEWORK}</TargetFramework>#" \
+          grep -qF "<TargetFramework>net11.0</TargetFramework>" Directory.Build.props \
+            || { echo "::error file=Directory.Build.props::No <TargetFramework>net11.0</TargetFramework> to retarget - update this workflow."; exit 1; }
+          sed -i "s#<TargetFramework>net11.0</TargetFramework>#<TargetFramework>${TARGET_FRAMEWORK}</TargetFramework>#" \
             Directory.Build.props
 
       # Daily EF Core builds live on the dnceng feed; Npgsql previews are on nuget.org. Central Package
@@ -85,10 +102,8 @@ jobs:
       #
       # `Microsoft.*` / `System.*` are mapped to BOTH sources on purpose. Only the longest matching
       # pattern counts, so a narrower list (say `Microsoft.EntityFrameworkCore*`) silently cuts the
-      # dnceng feed out for every sibling a preview drags in - which is how a run died on
-      # "Unable to find package Microsoft.Data.Sqlite.Core ... Versions from dotnet11 were not
-      # considered". Listing them under both leaves an official preview on nuget.org and a daily build
-      # on dnceng equally reachable, and NuGet takes the best match.
+      # dnceng feed out for sibling packages such as Microsoft.Data.Sqlite.Core. Mapping both prefixes
+      # to both sources lets NuGet choose from the official previews and daily builds.
       - name: Add dotnet-eng feed
         run: |
           cat > nuget.config <<'EOF'
@@ -97,7 +112,7 @@ jobs:
             <packageSources>
               <clear />
               <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
-              <add key="dotnet11" value="https://pkgs.dev.azure.com/dnceng/public/_packaging/dotnet11/nuget/v3/index.json" />
+              <add key="dotnet12" value="https://pkgs.dev.azure.com/dnceng/public/_packaging/dotnet12/nuget/v3/index.json" />
             </packageSources>
             <packageSourceMapping>
               <packageSource key="nuget.org">
@@ -105,7 +120,7 @@ jobs:
                 <package pattern="Microsoft.*" />
                 <package pattern="System.*" />
               </packageSource>
-              <packageSource key="dotnet11">
+              <packageSource key="dotnet12">
                 <package pattern="Microsoft.*" />
                 <package pattern="System.*" />
               </packageSource>

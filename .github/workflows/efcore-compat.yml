@@ -1,9 +1,9 @@
-name: EF Core 10.x compatibility canary
+name: EF Core 11.x compatibility canary
 
-# Weekly: build and test against the latest *stable* EF Core 10.x + Npgsql provider from nuget.org.
+# Weekly: build and test against the latest *stable* EF Core 11.x + Npgsql provider from nuget.org.
 # Directory.Packages.props pins a floor version (tested on every PR by ci.yml); this canary proves the
 # floor still holds against whatever is newest in the same major line, since NuGet treats that pin as a
-# minimum, not an exact version - consumers are free to float higher within 10.x.
+# minimum, not an exact version - consumers are free to float higher within 11.x.
 #
 # Failure opens (or updates) one issue labelled `efcore-compat`. It never blocks PRs.
 
@@ -14,7 +14,7 @@ on:
     inputs:
       version_pattern:
         description: "Floating stable version for Microsoft.EntityFrameworkCore.* and Npgsql.EntityFrameworkCore.PostgreSQL"
-        default: "10.*"
+        default: "11.*"
         required: true
 
 permissions:
@@ -24,7 +24,7 @@ permissions:
 env:
   DOTNET_NOLOGO: true
   DOTNET_CLI_TELEMETRY_OPTOUT: true
-  VERSION_PATTERN: ${{ github.event.inputs.version_pattern || '10.*' }}
+  VERSION_PATTERN: ${{ github.event.inputs.version_pattern || '11.*' }}
 
 jobs:
   canary:
@@ -89,12 +89,12 @@ jobs:
           [ "${{ steps.restore.outcome }}" = "skipped" ] && STEP="setup"
           [ "${{ steps.restore.outcome }}" = "success" ] && STEP="build"
           [ "${{ steps.build.outcome }}" = "success" ] && STEP="test"
-          TITLE="EF Core 10.x compatibility canary failed at ${STEP} (${VERSION_PATTERN})"
+          TITLE="EF Core 11.x compatibility canary failed at ${STEP} (${VERSION_PATTERN})"
           BODY="Weekly canary against \`${VERSION_PATTERN}\` failed at **${STEP}**.
 
-          This is within the supported 10.x line (see DESIGN.md D11), not a preview - unlike
+          This is within the supported 11.x line (see DESIGN.md D11), not a preview - unlike
           \`efcore-preview\`, this means the pinned floor in Directory.Packages.props is no longer
-          compatible with a newer stable 10.x release users can already resolve to.
+          compatible with a newer stable 11.x release users can already resolve to.
 
           Run: ${RUN_URL}
 

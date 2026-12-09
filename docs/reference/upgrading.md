@@ -12,6 +12,19 @@ Hindsight follows semantic versioning: a minor or patch release never needs a co
 but it may add a manual database step (listed here) or start rejecting something that was silently
 wrong before. The one exception is 1.4, which renames two `ChangeContext` members (below).
 
+## Upgrading to 2.0
+
+- Target `net11.0` or later. Update EF Core and `dotnet-ef` to 11.0.1 or later in the 11.x line,
+  and the Npgsql EF Core provider to 11.x.
+- If your IDE loads the bundled `HDST001` analyzer, use an IDE with Roslyn 5.12 or later.
+- For PostgreSQL 14 or 15, set the actual server version in `UseNpgsql` (for example
+  `SetPostgresVersion(14, 0)`). Npgsql 11 now generates SQL for PostgreSQL 16 by default.
+
+The Hindsight upgrade requires no database migration. Review the
+[EF Core 11 breaking changes](https://learn.microsoft.com/en-us/ef/core/what-is-new/ef-core-11.0/breaking-changes)
+and [Npgsql EF Core 11 release notes](https://www.npgsql.org/efcore/release-notes/11.0.html) for changes
+that affect your application.
+
 ## Upgrading to 1.4.2
 
 ### Historical queries now apply global query filters

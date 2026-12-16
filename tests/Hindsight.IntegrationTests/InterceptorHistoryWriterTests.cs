@@ -151,6 +151,27 @@ public sealed class InterceptorHistoryWriterTests(PostgresFixture postgres)
         Assert.Contains("policies", ex.Message, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task Delete_batch_with_a_missing_key_keeps_the_other_rows_and_their_history()
+    {
+        var time = new MutableTimeProvider(_t0);
+        await using var h = await CreateAsync(HistoryWriter.Interceptor,
+            nameof(Delete_batch_with_a_missing_key_keeps_the_other_rows_and_their_history), time);
+        var first = NewPolicy("ACME-1");
+        var last = NewPolicy("ACME-2");
+        h.Db.AddRange(first, last);
+        await h.Db.SaveChangesAsync(Ct);
+
+        time.Advance(TimeSpan.FromMinutes(1));
+        await using var deleter = NewContext(h.ConnectionString, HistoryWriter.Interceptor, time);
+        deleter.Policies.RemoveRange(new Policy { Id = first.Id }, new Policy { Id = 999 }, new Policy { Id = last.Id });
+        await Assert.ThrowsAsync<InvalidOperationException>(() => deleter.SaveChangesAsync(Ct));
+
+        Assert.Equal(2, await h.Db.Policies.CountAsync(Ct));
+        Assert.True(Assert.Single(await ReadHistoryAsync(h.ConnectionString, first.Id)).IsOpen);
+        Assert.True(Assert.Single(await ReadHistoryAsync(h.ConnectionString, last.Id)).IsOpen);
+    }
+
     [Theory]
     [InlineData(HistoryWriter.Interceptor)]
     public async Task Update_touching_only_an_excluded_property_writes_no_history_row(HistoryWriter writer)
@@ -297,6 +318,78 @@ public sealed class InterceptorHistoryWriterTests(PostgresFixture postgres)
 
         var untouched = Assert.Single(sensor2);
         Assert.True(untouched.IsOpen); // the other chain was left alone
+    }
+
+    [Fact]
+    public async Task Batched_composite_keys_keep_their_own_clamped_boundaries_and_delete_values()
+    {
+        var time = new MutableTimeProvider(_t0);
+        await using var h = await CreateAsync(HistoryWriter.Interceptor,
+            nameof(Batched_composite_keys_keep_their_own_clamped_boundaries_and_delete_values), time);
+        var first = new Reading { SensorId = 1, Sequence = 1, Value = 10 };
+        var second = new Reading { SensorId = 1, Sequence = 2, Value = 20 };
+        var other = new Reading { SensorId = 2, Sequence = 1, Value = 30 };
+        h.Db.AddRange(first, other);
+        await h.Db.SaveChangesAsync(Ct);
+        time.Advance(TimeSpan.FromHours(1));
+        h.Db.Add(second);
+        await h.Db.SaveChangesAsync(Ct);
+
+        time.Advance(TimeSpan.FromMinutes(-30));
+        first.Value = 11;
+        second.Value = 21;
+        await h.Db.SaveChangesAsync(Ct);
+
+        await using var deleter = NewContext(h.ConnectionString, HistoryWriter.Interceptor, time);
+        deleter.Readings.RemoveRange(new Reading { SensorId = 1, Sequence = 2 }, new Reading { SensorId = 1, Sequence = 1 });
+        await deleter.SaveChangesAsync(Ct);
+
+        var versions = await ReadReadingHistoryAsync(h.ConnectionString, sensorId: 1);
+        var firstChain = versions.Where(v => v.Number == "1").ToList();
+        var secondChain = versions.Where(v => v.Number == "2").ToList();
+        AssertWellFormedChain(firstChain);
+        AssertWellFormedChain(secondChain);
+        Assert.Equal([(short)1, (short)2, (short)3], firstChain.Select(v => v.Operation));
+        Assert.Equal([(short)1, (short)2, (short)3], secondChain.Select(v => v.Operation));
+        Assert.Equal(_t0.UtcDateTime.AddMinutes(30), firstChain[1].ValidFrom);
+        Assert.Equal(_t0.UtcDateTime.AddHours(1).AddTicks(10), secondChain[1].ValidFrom);
+        Assert.Equal(11m, firstChain[2].Premium);
+        Assert.Equal(21m, secondChain[2].Premium);
+        Assert.True(Assert.Single(await ReadReadingHistoryAsync(h.ConnectionString, sensorId: 2)).IsOpen);
+    }
+
+    [Fact]
+    public async Task Batched_delete_snapshots_the_committed_value_after_waiting_for_a_row_lock()
+    {
+        var time = new MutableTimeProvider(_t0);
+        await using var h = await CreateAsync(HistoryWriter.Interceptor,
+            nameof(Batched_delete_snapshots_the_committed_value_after_waiting_for_a_row_lock), time);
+        var first = NewPolicy("ACME-1");
+        var second = NewPolicy("ACME-2");
+        h.Db.AddRange(first, second);
+        await h.Db.SaveChangesAsync(Ct);
+
+        time.Advance(TimeSpan.FromMinutes(1));
+        await using var writerTransaction = await h.Db.Database.BeginTransactionAsync(Ct);
+        first.Premium = 250m;
+        await h.Db.SaveChangesAsync(Ct);
+
+        var deleteTime = new MutableTimeProvider(_t0.AddMinutes(2));
+        await using var deleter = NewContext(h.ConnectionString, HistoryWriter.Interceptor, deleteTime);
+        deleter.Policies.RemoveRange(new Policy { Id = first.Id }, new Policy { Id = second.Id });
+        var delete = deleter.SaveChangesAsync(Ct);
+        await WaitUntilOneSessionIsBlockedOnALockAsync(h.ConnectionString);
+        await writerTransaction.CommitAsync(Ct);
+        await delete;
+
+        var firstChain = await ReadHistoryAsync(h.ConnectionString, first.Id);
+        var secondChain = await ReadHistoryAsync(h.ConnectionString, second.Id);
+        AssertWellFormedChain(firstChain);
+        AssertWellFormedChain(secondChain);
+        Assert.Equal([(short)1, (short)2, (short)3], firstChain.Select(v => v.Operation));
+        Assert.Equal([(short)1, (short)3], secondChain.Select(v => v.Operation));
+        Assert.Equal(250m, firstChain[^1].Premium);
+        Assert.Equal(100m, secondChain[^1].Premium);
     }
 
     [Fact]

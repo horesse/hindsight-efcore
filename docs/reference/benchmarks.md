@@ -10,8 +10,9 @@ What Hindsight adds to a `SaveChanges`, measured with BenchmarkDotNet
 uses its own database and measures one `SaveChanges` per iteration, re-seeding between iterations.
 `None` is plain EF Core without Hindsight, the baseline.
 
-Measured on an AMD Ryzen 7 7800X3D, Windows 11, .NET SDK 10.0.400, PostgreSQL 17 in Docker. **Your
-numbers will differ**: compare the columns with each other, not with your hardware. To re-run:
+Measured on an AMD Ryzen 7 7800X3D with Windows 11, .NET 11.0.0 (SDK 11.0.100), EF Core 11.0.1,
+Npgsql EF Core provider 11.0.0, PostgreSQL 17 in Docker, and BenchmarkDotNet 0.16.0-preview.2.
+Compare the writers using the baseline from the same run. To re-run the benchmarks, use:
 
 ```bash
 dotnet run -c Release --project benchmarks/Hindsight.Benchmarks -- --filter '*'
@@ -23,45 +24,46 @@ Mean time of one `SaveChanges` over N temporal entities:
 
 | operation | rows | None | Interceptor | Trigger |
 |---|--:|--:|--:|--:|
-| insert | 1 | 1.0 ms | 3.4 ms | 1.8 ms |
-| insert | 100 | 9.3 ms | 16 ms | 12 ms |
-| insert | 1000 | 63 ms | 106 ms | 83 ms |
-| update | 1 | 0.7 ms | 3.1 ms | 1.0 ms |
-| update | 100 | 7.5 ms | 23 ms | 13 ms |
-| delete | 1 | 0.7 ms | 3.0 ms | 1.0 ms |
-| delete | 100 | 6.0 ms | 22 ms | 12 ms |
+| insert | 1 | 1.2 ms | 4.4 ms | 2.0 ms |
+| insert | 100 | 10.9 ms | 15.7 ms | 16.5 ms |
+| insert | 1,000 | 65.5 ms | 84.7 ms | 104.6 ms |
+| update | 1 | 0.9 ms | 4.4 ms | 1.4 ms |
+| update | 100 | 9.1 ms | 13.4 ms | 15.8 ms |
+| delete | 1 | 0.9 ms | 4.6 ms | 1.3 ms |
+| delete | 100 | 8.2 ms | 16.3 ms | 13.8 ms |
 
 Managed allocations for the same calls:
 
 | operation | rows | None | Interceptor | Trigger |
 |---|--:|--:|--:|--:|
-| insert | 100 | 855 KB | 1580 KB | 960 KB |
-| insert | 1000 | 8166 KB | 14930 KB | 9213 KB |
-| update | 100 | 499 KB | 1367 KB | 592 KB |
-| delete | 100 | 373 KB | 1228 KB | 478 KB |
+| insert | 1 | 13.48 KB | 20.51 KB | 15.02 KB |
+| insert | 100 | 845 KB | 1,191 KB | 895 KB |
+| insert | 1,000 | 8,425 KB | 11,938 KB | 8,918 KB |
+| update | 1 | 8.46 KB | 16.65 KB | 9.85 KB |
+| update | 100 | 534 KB | 905 KB | 567 KB |
+| delete | 1 | 7.65 KB | 17.37 KB | 9.18 KB |
+| delete | 100 | 384 KB | 830 KB | 433 KB |
 
-- **Trigger** stays within about 1.2–2× plain EF Core. The database writes history inside the same
-  statement; the application pays only for the change-context push, if any, and the transaction around
-  it.
-- **Interceptor** sends all history statements of a `SaveChanges` in one batched round trip, split
-  every 512 rows. What remains is executing them: about 1.8× the baseline for a 100-row insert, about
-  3× for a 100-row update or delete (two statements per row), and about 1.7× at 1000 rows.
-- Single-row figures sit close to the round-trip noise floor; read the 100- and 1000-row rows for the
-  trend.
+- **Trigger** takes about 1.5–1.8× the baseline for the 100- and 1,000-row cases. PostgreSQL writes
+  history inside the same statement. The change-context benchmark below measures the extra round
+  trip when a provider is configured.
+- **Interceptor** takes about 1.4–2× the baseline for the 100-row cases. Each SQL statement writes
+  a group of rows of the same type and operation. A single row uses a cached SQL template with one
+  command for each database operation. Deletes read and lock the source rows before saving.
+- Single-row timings are sensitive to round-trip latency.
 
 ## Change context
 
 The same 100-row update, with and without an `IChangeContextProvider` (a fixed provider with no I/O,
 so this is the plumbing only):
 
-| writer | without | with | difference |
+| writer | without | with | change in allocations |
 |---|--:|--:|--:|
-| Interceptor | 23.0 ms | 23.8 ms | within noise |
-| Trigger | 12.7 ms | 15.7 ms | +3.0 ms, +24 KB |
+| Interceptor | 21.31 ms | 18.04 ms | under 1 KB |
+| Trigger | 18.98 ms | 19.61 ms | +24.46 KB |
 
-For the trigger writer, the difference is the one `set_config` round trip per `SaveChanges`. For the
-interceptor writer, the provider call and the five extra columns fold into the round trip it already
-makes.
+The timing confidence intervals overlap for each writer. Trigger adds a `set_config` round trip per
+`SaveChanges`. Interceptor sends the five context columns in its existing history batch.
 
 ## Tracked but unchanged entities
 
@@ -72,10 +74,10 @@ scale is mostly noise, so allocations are the signal:
 
 | TrackedUnchangedCount | None | Interceptor | Trigger |
 |--:|--:|--:|--:|
-| 0 | 9.09 KB | 26.51 KB | 10.61 KB |
-| 100 | 59.88 KB | 134.55 KB | 115.53 KB |
-| 1,000 | 516.75 KB | 1,102.20 KB | 1,056.81 KB |
-| 10,000 | 5,085.98 KB | 10,805.23 KB | 10,478.28 KB |
+| 0 | 8.46 KB | 16.65 KB | 9.85 KB |
+| 100 | 54.50 KB | 115.34 KB | 105.42 KB |
+| 1,000 | 469.34 KB | 1,001.20 KB | 963.16 KB |
+| 10,000 | 4,617.78 KB | 9,860.66 KB | 9,541.36 KB |
 
 The remaining overhead, about 2× at 10,000 tracked entities, is one extra change-detection pass that
 Hindsight runs before the writer, so it can reject a save of a historical snapshot before anything is

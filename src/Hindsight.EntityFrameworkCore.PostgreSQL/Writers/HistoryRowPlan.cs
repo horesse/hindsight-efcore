@@ -13,15 +13,12 @@ internal enum HistoryOperation : short
 }
 
 /// <summary>
-/// A single tracked temporal change, captured before <c>SaveChanges</c> hits the database and
-/// completed afterwards. One instance becomes one SQL statement: an <c>INSERT</c> for an added
-/// entity; for updates and deletes, a "close previous version" <c>UPDATE</c> in a CTE feeding the
-/// <c>INSERT</c> of the new version.
+/// A tracked temporal change captured before <c>SaveChanges</c> and completed afterwards.
 /// </summary>
 internal sealed class PendingHistoryRow
 {
-    /// <summary>The generated property-bag history entity type this row is written into.</summary>
-    public required IEntityType HistoryEntityType { get; init; }
+    /// <summary>The model metadata shared by rows of this entity type.</summary>
+    public required TemporalWritePlan Plan { get; init; }
 
     /// <summary>
     /// The history operation's state: <c>Added</c>, <c>Modified</c> or <c>Deleted</c>. <c>Modified</c> also
@@ -36,28 +33,7 @@ internal sealed class PendingHistoryRow
     /// </summary>
     public required EntityEntry? Entry { get; init; }
 
-    /// <summary>
-    /// The main (non-history) entity type of the tracked entry. Used only for <c>Deleted</c> rows, by
-    /// <see cref="DeletedRowSnapshotReader"/>, to re-read the row's real column values from the source
-    /// table before EF Core deletes it — <see cref="EntityEntry.OriginalValues"/> cannot be trusted for
-    /// that (see the reader's remarks).
-    /// </summary>
-    public required IEntityType SourceEntityType { get; init; }
-
-    /// <summary>
-    /// Every versioned column mirrored onto the history table, including the primary-key columns and the
-    /// columns of table-split complex properties and owned references (DESIGN.md D9).
-    /// </summary>
-    public required IReadOnlyList<VersionedColumn> VersionedColumns { get; init; }
-
-    /// <summary>History column names of the source primary key, for the "close previous version" predicate.</summary>
-    public required IReadOnlyList<string> KeyColumns { get; init; }
-
-    /// <summary>Name of the period-start column on the history table.</summary>
-    public required string PeriodStartColumn { get; init; }
-
-    /// <summary>Name of the period-end column on the history table.</summary>
-    public required string PeriodEndColumn { get; init; }
+    public IEntityType SourceEntityType => Plan.SourceEntityType;
 
     /// <summary>
     /// Versioned column values. Populated up front for <c>Deleted</c> from <c>OriginalValues</c> — a
@@ -75,6 +51,7 @@ internal sealed class PendingHistoryRow
 /// </summary>
 internal sealed class TemporalWritePlan
 {
+    public required IEntityType SourceEntityType { get; init; }
     public required IEntityType HistoryEntityType { get; init; }
 
     /// <summary>The <see cref="VersionedColumns.Collect"/> columns that the history table actually has.</summary>
@@ -120,6 +97,7 @@ internal sealed class TemporalWritePlan
 
         return new TemporalWritePlan
         {
+            SourceEntityType = entityType,
             HistoryEntityType = historyType,
             Columns = VersionedColumns.Collect(entityType)
                 .Where(column => historyType.FindProperty(column.Column) is not null)
@@ -188,14 +166,9 @@ internal static class HistoryRowPlan
 
                 var row = new PendingHistoryRow
                 {
-                    HistoryEntityType = plan.HistoryEntityType,
+                    Plan = plan,
                     State = state,
                     Entry = state == EntityState.Deleted ? null : entry,
-                    SourceEntityType = entry.Metadata,
-                    VersionedColumns = plan.Columns,
-                    KeyColumns = plan.KeyColumns,
-                    PeriodStartColumn = plan.PeriodStartColumn,
-                    PeriodEndColumn = plan.PeriodEndColumn,
                 };
 
                 if (state == EntityState.Deleted)
@@ -210,11 +183,17 @@ internal static class HistoryRowPlan
                     // versioned column — key columns and nested members included — with the row's real
                     // values read fresh from the source table before the delete. Never write history rows
                     // from this loop's output without that step running first.
-                    foreach (var column in row.VersionedColumns)
+                    foreach (var column in plan.Columns)
                     {
                         row.Values[column.Column] = column.IsNested
                             ? null
                             : entry.OriginalValues[(IProperty)column.Property];
+                    }
+
+                    // The lock query always identifies the original row by its full source key.
+                    foreach (var key in entry.Metadata.FindPrimaryKey()!.Properties)
+                    {
+                        row.Values[key.GetColumnName()!] = entry.OriginalValues[key];
                     }
                 }
 
@@ -242,7 +221,7 @@ internal static class HistoryRowPlan
                 continue;
             }
 
-            foreach (var column in row.VersionedColumns)
+            foreach (var column in row.Plan.Columns)
             {
                 row.Values[column.Column] = ReadCurrentValue(entry, column);
             }

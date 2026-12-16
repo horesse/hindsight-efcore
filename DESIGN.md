@@ -59,13 +59,22 @@ Revisit if: a column kind still diverges after mirroring (ranges, composite/enum
   Ambient TransactionScope). In `SavedChanges` — after the batch, so store-generated keys are known — it re-reads current
   values for `Added`/`Modified` and writes the history rows on the same connection and transaction
   via parameterised SQL (`ISqlGenerationHelper` for identifiers, each history column's
-  `RelationalTypeMapping` for values); it commits only the transaction it started itself. Cross-hook
-  state is keyed by the `DbContext` instance, never a field. Timestamp from `TimeProvider`
+  `RelationalTypeMapping` for values). It commits only the transaction it started itself. History
+  inserts read from a `VALUES` relation. Consecutive rows of the same entity type and operation share
+  one statement, bounded by the 512-row batch size and PostgreSQL's bind-parameter limit. Closing a
+  chain identified by a partially excluded composite key stays sequential because several source keys
+  can share that chain. Both the history write and the delete snapshot cache their SQL shapes and
+  bindings by model plan and SQL generation helper. A single row uses a prebuilt statement on one
+  command, and each save binds its own values. Cross-hook state is keyed by the `DbContext` instance.
+  Timestamp from `TimeProvider`
   (`CoreOptionsExtension.ApplicationServiceProvider` → `TimeProvider` ?? `TimeProvider.System`), one
-  per `SaveChanges`. A `Modified`/`Deleted` row is one statement: a data-modifying CTE closes the
-  open version with `GREATEST(@ts, valid_from + interval '1 microsecond')` and the outer `INSERT`
-  starts the new version at the value the CTE returned (falling back to `@ts` when there was no open
-  version) — the same clamp the trigger applies. Guaranteed as a result: a version chain is always
+  per `SaveChanges`. Before deleting, a batched `SELECT ... FOR UPDATE` reads and locks source rows by
+  their full primary key. An input ordinal ties each snapshot to its pending row and identifies a
+  missing row before EF sends the delete. For each `Modified`/`Deleted` group, a data-modifying CTE
+  closes the open versions with `GREATEST(@ts, valid_from + interval '1 microsecond')` and returns
+  the boundary for each input ordinal. The outer `INSERT` uses that boundary for the corresponding
+  version (falling back to `@ts` when there was no open version), the same clamp the trigger applies.
+  Guaranteed as a result: a version chain is always
   contiguous with strictly positive intervals and exactly one open version, whatever `@ts` a
   `SaveChanges` captured — including a transaction that captured `@ts` and then waited on the row
   lock while another one committed a newer version, and a clock that steps backwards between saves.

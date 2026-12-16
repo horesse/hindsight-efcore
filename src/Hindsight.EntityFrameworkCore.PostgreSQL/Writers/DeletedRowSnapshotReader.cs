@@ -1,4 +1,5 @@
 using System.Data.Common;
+using System.Runtime.CompilerServices;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata;
@@ -7,163 +8,179 @@ using Microsoft.EntityFrameworkCore.Storage;
 namespace Hindsight.Writers;
 
 /// <summary>
-/// Overwrites <see cref="PendingHistoryRow.Values"/> for every <see cref="HistoryOperation.Delete"/>
-/// row with the row's real, currently-committed column values, read fresh from the source table by
-/// primary key — <em>never</em> from <see cref="Microsoft.EntityFrameworkCore.ChangeTracking.EntityEntry.OriginalValues"/>.
-/// <para>
-/// <c>OriginalValues</c> is the entity's real last-known state only when the entity was loaded by a
-/// query first. The common "delete by id" shorthand — <c>Remove(new T { Id = id })</c>, or
-/// <c>Attach</c> then <c>Remove</c> — never loads the entity, so <c>OriginalValues</c> on that stub is
-/// just whatever CLR-default values the caller's instance happened to hold: <see langword="default"/>
-/// for every non-key property, not the database's last version. EF Core exposes no reliable public
-/// signal that distinguishes "loaded, then removed" from "attached as a stub, then removed" — both end
-/// up with <c>OriginalValues == CurrentValues</c> — so this reader does not try to guess; it always
-/// re-reads, for every <c>Deleted</c> row, rather than risk a fabricated tombstone.
-/// This is what DESIGN.md D5/D12 promise: the delete tombstone carries the entity's real pre-delete
-/// values, not whatever happened to be sitting in the caller's stub.
-/// </para>
-/// <para>
-/// Runs from <see cref="HistoryWriterInterceptor"/>'s <c>SavingChanges</c>/<c>SavingChangesAsync</c>,
-/// after the writer's own transaction (or the caller's ambient one) is open but before EF Core sends
-/// the <c>DELETE</c> — the row still exists, and the read happens in the same transaction that is
-/// about to delete it. <c>SELECT … FOR UPDATE</c> locks each row until that <c>DELETE</c> commits or
-/// rolls back, closing the window where a concurrent transaction could change the row between this
-/// read and the delete. If a row is not found — already deleted concurrently, or a stub whose key
-/// does not match any row — this throws rather than write an empty/fabricated tombstone.
-/// </para>
-/// <para>
-/// Cost: one extra round trip per <c>SaveChanges</c> that deletes at least one temporal entity, paid
-/// even when the entity was already loaded — there is no reliable way to skip it only for the stub
-/// case. <c>Added</c>/<c>Modified</c> rows are unaffected: <see cref="HistoryRowPlan.FillGeneratedValues"/>
-/// already re-reads <c>CurrentValues</c> after the save, which reflects what was actually just written.
-/// </para>
+/// Re-reads the versioned values by primary key and locks the source rows in the save's transaction.
+/// An attached stub's original values can be CLR defaults, so every delete needs this read.
+/// The lock holds until commit or rollback and the snapshot always precedes EF's DELETE.
 /// </summary>
 internal static class DeletedRowSnapshotReader
 {
+    private static readonly ConditionalWeakTable<TemporalWritePlan, ConditionalWeakTable<ISqlGenerationHelper, SelectTemplate>> _templates = new();
+
     public static void Read(DbContext context, IReadOnlyList<PendingHistoryRow> rows)
     {
-        var deleted = DeletedRows(rows);
-        if (deleted is null)
+        var (first, deleted) = DeletedRows(rows);
+        if (first is null)
         {
             return;
         }
 
         var (connection, transaction, sqlHelper) = Resolve(context);
-        var templates = new TemplateCache(sqlHelper);
-
         using var parameterFactory = connection.CreateCommand();
+        if (deleted is null)
+        {
+            parameterFactory.Transaction = transaction;
+            var template = PrepareSingle(parameterFactory, sqlHelper, first);
+            using var singleReader = parameterFactory.ExecuteReader();
+            ApplyRow(singleReader, singleReader.Read(), first, 0, template);
+            CheckResultEnd(singleReader.Read());
+            return;
+        }
+
         using var batch = connection.CreateBatch();
         batch.Transaction = transaction;
 
-        foreach (var row in deleted)
-        {
-            AppendRow(batch, parameterFactory, templates, row);
-        }
-
+        var selections = AppendCommands(batch, parameterFactory, sqlHelper, deleted);
         using var reader = batch.ExecuteReader();
-        Apply(reader, deleted, templates);
+        foreach (var selection in selections)
+        {
+            for (var index = selection.Start; index < selection.End; index++)
+            {
+                ApplyRow(reader, reader.Read(), deleted[index], index, selection.Template);
+            }
+
+            CheckResultEnd(reader.Read());
+            reader.NextResult();
+        }
     }
 
     public static async Task ReadAsync(
         DbContext context, IReadOnlyList<PendingHistoryRow> rows, CancellationToken cancellationToken)
     {
-        var deleted = DeletedRows(rows);
-        if (deleted is null)
+        var (first, deleted) = DeletedRows(rows);
+        if (first is null)
         {
             return;
         }
 
         var (connection, transaction, sqlHelper) = Resolve(context);
-        var templates = new TemplateCache(sqlHelper);
-
         await using var parameterFactory = connection.CreateCommand();
+        if (deleted is null)
+        {
+            parameterFactory.Transaction = transaction;
+            var template = PrepareSingle(parameterFactory, sqlHelper, first);
+            await using var singleReader = await parameterFactory.ExecuteReaderAsync(cancellationToken);
+            var found = await singleReader.ReadAsync(cancellationToken);
+            ApplyRow(singleReader, found, first, 0, template);
+            CheckResultEnd(await singleReader.ReadAsync(cancellationToken));
+            return;
+        }
+
         await using var batch = connection.CreateBatch();
         batch.Transaction = transaction;
 
-        foreach (var row in deleted)
-        {
-            AppendRow(batch, parameterFactory, templates, row);
-        }
-
+        var selections = AppendCommands(batch, parameterFactory, sqlHelper, deleted);
         await using var reader = await batch.ExecuteReaderAsync(cancellationToken);
-        await ApplyAsync(reader, deleted, templates, cancellationToken);
-    }
-
-    private static List<PendingHistoryRow>? DeletedRows(IReadOnlyList<PendingHistoryRow> rows)
-    {
-        List<PendingHistoryRow>? deleted = null;
-        foreach (var row in rows)
+        foreach (var selection in selections)
         {
-            if (row.State == EntityState.Deleted)
+            for (var index = selection.Start; index < selection.End; index++)
             {
-                (deleted ??= []).Add(row);
-            }
-        }
-
-        return deleted;
-    }
-
-    private static (DbConnection Connection, DbTransaction? Transaction, ISqlGenerationHelper SqlHelper) Resolve(
-        DbContext context)
-        => (context.Database.GetDbConnection(),
-            context.Database.CurrentTransaction?.GetDbTransaction(),
-            context.GetService<ISqlGenerationHelper>());
-
-    private static void AppendRow(DbBatch batch, DbCommand parameterFactory, TemplateCache templates, PendingHistoryRow row)
-    {
-        var template = templates.For(row.SourceEntityType);
-
-        var command = batch.CreateBatchCommand();
-        command.CommandText = template.Sql;
-
-        foreach (var key in template.KeyBindings)
-        {
-            command.Parameters.Add(Parameter(
-                parameterFactory, key.ParameterName, row.Values.GetValueOrDefault(key.ColumnName), key.Mapping));
-        }
-
-        batch.BatchCommands.Add(command);
-    }
-
-    private static DbParameter Parameter(DbCommand factory, string name, object? value, RelationalTypeMapping mapping)
-        => mapping.CreateParameter(factory, name, value);
-
-    private static void Apply(DbDataReader reader, List<PendingHistoryRow> rows, TemplateCache templates)
-    {
-        foreach (var row in rows)
-        {
-            if (!reader.Read())
-            {
-                throw RowNotFound(row);
+                var found = await reader.ReadAsync(cancellationToken);
+                ApplyRow(reader, found, deleted[index], index, selection.Template);
             }
 
-            ApplyCurrentResult(reader, row, templates.For(row.SourceEntityType));
-            reader.NextResult();
-        }
-    }
-
-    private static async Task ApplyAsync(
-        DbDataReader reader, List<PendingHistoryRow> rows, TemplateCache templates, CancellationToken cancellationToken)
-    {
-        foreach (var row in rows)
-        {
-            if (!await reader.ReadAsync(cancellationToken))
-            {
-                throw RowNotFound(row);
-            }
-
-            ApplyCurrentResult(reader, row, templates.For(row.SourceEntityType));
+            CheckResultEnd(await reader.ReadAsync(cancellationToken));
             await reader.NextResultAsync(cancellationToken);
         }
     }
 
-    private static void ApplyCurrentResult(DbDataReader reader, PendingHistoryRow row, SelectTemplate template)
+    private static (PendingHistoryRow? First, List<PendingHistoryRow>? Multiple) DeletedRows(IReadOnlyList<PendingHistoryRow> rows)
     {
+        PendingHistoryRow? first = null;
+        List<PendingHistoryRow>? deleted = null;
+        foreach (var row in rows)
+        {
+            if (row.State != EntityState.Deleted)
+            {
+                continue;
+            }
+
+            if (first is null)
+            {
+                first = row;
+            }
+            else
+            {
+                (deleted ??= [first]).Add(row);
+            }
+        }
+
+        return (first, deleted);
+    }
+
+    private static (DbConnection Connection, DbTransaction? Transaction, ISqlGenerationHelper SqlHelper) Resolve(DbContext context)
+        => (context.Database.GetDbConnection(),
+            context.Database.CurrentTransaction?.GetDbTransaction(),
+            context.GetService<ISqlGenerationHelper>());
+
+    private static SelectTemplate TemplateFor(TemporalWritePlan plan, ISqlGenerationHelper sqlHelper)
+        => _templates.GetOrCreateValue(plan).GetOrAdd(sqlHelper, static (helper, key) => BuildTemplate(key, helper), plan);
+
+    private static SelectTemplate PrepareSingle(DbCommand command, ISqlGenerationHelper sqlHelper, PendingHistoryRow row)
+    {
+        var template = TemplateFor(row.Plan, sqlHelper);
+        command.CommandText = template.SingleSql;
+        template.Input.BindSingle(command, row);
+        return template;
+    }
+
+    private static List<Selection> AppendCommands(
+        DbBatch batch, DbCommand parameterFactory, ISqlGenerationHelper sqlHelper, List<PendingHistoryRow> rows)
+    {
+        var selections = new List<Selection>();
+        var start = 0;
+        while (start < rows.Count)
+        {
+            var plan = rows[start].Plan;
+            var template = TemplateFor(plan, sqlHelper);
+            var limit = Math.Min(start + template.Input.RowsPerStatement(), rows.Count);
+            var end = start + 1;
+            while (end < limit && rows[end].Plan == plan)
+            {
+                end++;
+            }
+
+            var command = batch.CreateBatchCommand();
+            var values = template.Input.BindBatch(command, parameterFactory, rows, start, end);
+            command.CommandText = template.SqlBeforeInput + values + template.SqlAfterInput;
+            batch.BatchCommands.Add(command);
+            selections.Add(new Selection(start, end, template));
+            start = end;
+        }
+
+        return selections;
+    }
+
+    private static void ApplyRow(DbDataReader reader, bool found, PendingHistoryRow row, int ordinal, SelectTemplate template)
+    {
+        // The ordinal comes from the input key, so a missing row cannot shift the remaining snapshots.
+        if (!found || reader.GetInt32(0) != ordinal)
+        {
+            throw RowNotFound(row);
+        }
+
         for (var i = 0; i < template.SelectColumns.Count; i++)
         {
-            var (column, mapping) = template.SelectColumns[i];
-            var raw = reader.IsDBNull(i) ? null : reader.GetValue(i);
-            row.Values[column] = mapping.Converter is { } converter ? converter.ConvertFromProvider(raw) : raw;
+            var column = template.SelectColumns[i];
+            var raw = reader.IsDBNull(i + 1) ? null : reader.GetValue(i + 1);
+            row.Values[column.Name] = column.Mapping.Converter is { } converter ? converter.ConvertFromProvider(raw) : raw;
+        }
+    }
+
+    private static void CheckResultEnd(bool hasExtraRow)
+    {
+        if (hasExtraRow)
+        {
+            throw new InvalidOperationException("Hindsight found more than one source row for a temporal entity key before deletion.");
         }
     }
 
@@ -179,72 +196,26 @@ internal static class DeletedRowSnapshotReader
             + "Load the entity first (e.g. FindAsync) before removing it.");
     }
 
-    // One parameter name / column / type-mapping triple for the WHERE predicate.
-    private readonly record struct ColumnBinding(string ParameterName, string ColumnName, RelationalTypeMapping Mapping);
-
-    // The invariant SQL and bindings for one source entity type, reused for every deleted row of that
-    // type within a SaveChanges.
-    private sealed class SelectTemplate
+    private static SelectTemplate BuildTemplate(TemporalWritePlan plan, ISqlGenerationHelper sqlHelper)
     {
-        public required string Sql { get; init; }
-
-        public required List<(string Column, RelationalTypeMapping Mapping)> SelectColumns { get; init; }
-
-        public required List<ColumnBinding> KeyBindings { get; init; }
+        var entityType = plan.SourceEntityType;
+        var table = sqlHelper.DelimitIdentifier(entityType.GetTableName()!, entityType.GetSchema());
+        // Includes table-split and complex columns through the same write plan the history writer uses.
+        var selectColumns = plan.Columns.Select(versioned =>
+            new TemporalValues.Column(versioned.Column, ((IProperty)versioned.Property).GetRelationalTypeMapping())).ToList();
+        var columnList = string.Join(", ", selectColumns.Select(column => "s." + sqlHelper.DelimitIdentifier(column.Name)));
+        var keys = entityType.FindPrimaryKey()!.Properties.Select(property =>
+            new TemporalValues.Column(property.GetColumnName()!, property.GetRelationalTypeMapping())).ToList();
+        var predicates = string.Join(" AND ", keys.Select((key, index) =>
+            $"s.{sqlHelper.DelimitIdentifier(key.Name)} = i.{TemporalValues.ColumnName(index)}"));
+        var input = new TemporalValues(keys);
+        var prefix = $"SELECT i.row_index, {columnList} FROM {table} AS s JOIN (";
+        var suffix = $") AS i({input.ColumnNames}) ON {predicates} ORDER BY i.row_index FOR UPDATE OF s";
+        return new SelectTemplate(prefix, suffix, prefix + input.SingleRowSql + suffix, selectColumns, input);
     }
 
-    private sealed class TemplateCache(ISqlGenerationHelper sqlHelper)
-    {
-        private readonly Dictionary<IEntityType, SelectTemplate> _templates = [];
+    private readonly record struct Selection(int Start, int End, SelectTemplate Template);
 
-        public SelectTemplate For(IEntityType entityType)
-        {
-            if (!_templates.TryGetValue(entityType, out var template))
-            {
-                template = Build(entityType);
-                _templates.Add(entityType, template);
-            }
-
-            return template;
-        }
-
-        private SelectTemplate Build(IEntityType entityType)
-        {
-            var table = sqlHelper.DelimitIdentifier(entityType.GetTableName()!, entityType.GetSchema());
-
-            // The same versioned columns HistoryRowPlan writes (TemporalWritePlan), nested complex and
-            // owned members included (DESIGN.md D9): an excluded property never becomes a history column,
-            // so there is nothing to re-read it for.
-            var selectColumns = new List<(string, RelationalTypeMapping)>();
-            var columnList = new List<string>();
-            foreach (var versioned in TemporalWritePlan.For(entityType)!.Columns)
-            {
-                var property = (IProperty)versioned.Property;
-                columnList.Add(sqlHelper.DelimitIdentifier(versioned.Column));
-                selectColumns.Add((versioned.Column, property.GetRelationalTypeMapping()));
-            }
-
-            var keyBindings = new List<ColumnBinding>();
-            var predicates = new List<string>();
-            var keyIndex = 0;
-            foreach (var keyProperty in entityType.FindPrimaryKey()!.Properties)
-            {
-                var column = keyProperty.GetColumnName()!;
-                var name = sqlHelper.GenerateParameterName("k" + keyIndex++);
-                predicates.Add($"{sqlHelper.DelimitIdentifier(column)} = {name}");
-                keyBindings.Add(new ColumnBinding(name, column, keyProperty.GetRelationalTypeMapping()));
-            }
-
-            var sql =
-                $"SELECT {string.Join(", ", columnList)} FROM {table} "
-                + $"WHERE {string.Join(" AND ", predicates)} FOR UPDATE";
-
-            return new SelectTemplate
-            {
-                Sql = sql,
-                SelectColumns = selectColumns,
-                KeyBindings = keyBindings,
-            };
-        }
-    }
+    private sealed record SelectTemplate(
+        string SqlBeforeInput, string SqlAfterInput, string SingleSql, List<TemporalValues.Column> SelectColumns, TemporalValues Input);
 }

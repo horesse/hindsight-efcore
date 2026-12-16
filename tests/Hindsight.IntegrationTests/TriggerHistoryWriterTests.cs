@@ -164,12 +164,10 @@ public sealed class TriggerHistoryWriterTests(PostgresFixture postgres)
     {
         await using var h = await CreateAsync(writer, nameof(Large_mixed_batch_keeps_every_version_chain_well_formed));
 
-        // More rows than the interceptor writer packs into one DbBatch (HistoryRowWriter.RowsPerBatch),
-        // so the chunk boundary is exercised. The interval assertions are the same ones the per-scenario
-        // theories above make — just at scale and interleaved in a single SaveChanges.
-        const int inserted = 550;
+        // Cross the 512-row boundary in both the history writes and the delete snapshot reads.
+        const int inserted = 730;
         const int updated = 200;
-        const int deleted = 100;
+        const int deleted = 520;
 
         var policies = new List<Policy>(inserted);
         for (var i = 0; i < inserted; i++)

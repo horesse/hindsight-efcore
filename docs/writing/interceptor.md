@@ -46,13 +46,12 @@ mode itself.
    from `TimeProvider` for the whole save, and opens a transaction if you have none (see
    [Transactions](/writing/transactions)).
 
-   For each `Deleted` entity it re-reads the row from the database by key (`SELECT … FOR UPDATE`).
-   An entity deleted without being loaded first, such as `Remove(new Policy { Id = id, … })`, only
-   holds default values, and those must not end up in the tombstone. If the row no longer exists, the
-   save throws `InvalidOperationException`.
+   For `Deleted` entities, it reads and locks the rows by primary key with batched `SELECT … FOR UPDATE`
+   queries. This captures the stored values even for an entity attached just to delete it, such as
+   `Remove(new Policy { Id = id, … })`. If any row is missing, the save throws `InvalidOperationException`.
 2. **The save runs** as usual.
-3. **After the save**, when store-generated keys are known, it writes history for every entity in a
-   single batched round trip (split every 512 rows):
+3. **After the save**, when store-generated keys are known, it writes history in batches of up to
+   512 rows. Consecutive rows of the same entity type and operation share a SQL statement:
    - `Added`: inserts an open version;
    - `Modified`: closes the open version and inserts the new one;
    - `Deleted`: closes the open version and inserts a tombstone.
@@ -97,5 +96,5 @@ database, whoever caused it.
 
 ## Cost
 
-About 1.7× to 3× the time of a plain `SaveChanges`, depending on the operation, and one extra round
-trip for a save that deletes a temporal entity. See the [benchmarks](/reference/benchmarks).
+A save that deletes temporal entities adds one round trip to read and lock their rows. See the
+[benchmarks](/reference/benchmarks) for the measured cost of each operation.

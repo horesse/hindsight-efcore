@@ -1,51 +1,32 @@
 using System.Data.Common;
 using System.Diagnostics;
+using System.Globalization;
+using System.Runtime.CompilerServices;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
-using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Storage;
 
 namespace Hindsight.Writers;
 
-/// <summary>
-/// Turns <see cref="PendingHistoryRow"/> values into parameterised SQL and runs it on the context's
-/// connection inside the current transaction. Identifiers go through
-/// <see cref="ISqlGenerationHelper"/> and values through each history column's
-/// <see cref="RelationalTypeMapping"/>; nothing is concatenated as a raw identifier.
-/// <para>
-/// Every statement of one <c>SaveChanges</c> is sent in a single <see cref="DbBatch"/> — one network
-/// round-trip — instead of a <see cref="DbCommand"/> per statement. Rows are chunked at
-/// <see cref="RowsPerBatch"/> so a batch stays well under PostgreSQL's 65535-parameters-per-<c>Bind</c>
-/// protocol limit; each chunk is one round-trip. The invariant SQL text and column list for each
-/// <c>(history entity type, state)</c> pair is built once per <c>SaveChanges</c> and reused for every
-/// row of that group — only the parameter values differ per row.
-/// </para>
-/// <para>
-/// A <c>Modified</c> or <c>Deleted</c> row is one statement: a data-modifying CTE closes the open
-/// version with <c>valid_to = GREATEST(@ts, valid_from + 1µs)</c> and the outer <c>INSERT</c> starts
-/// the new version at the value the CTE actually wrote. That is the same clamp the Trigger writer
-/// applies, and it is what keeps a version chain contiguous and strictly positive when the
-/// <c>@ts</c> this <c>SaveChanges</c> captured is older than the open version's <c>valid_from</c>:
-/// a transaction that captured its timestamp, then waited on the row lock while another one committed
-/// a newer version, or a clock that stepped backwards between two saves (DESIGN.md D3).
-/// </para>
-/// </summary>
+/// <summary>Writes groups of pending history rows on the context's connection and transaction.</summary>
 internal static class HistoryRowWriter
 {
-    // The current-version marker (DESIGN.md D5).
     private const string Infinity = "'infinity'::timestamptz";
+    private static readonly string[] _contextColumns =
+    [
+        HindsightHistoryColumns.ChangedBy,
+        HindsightHistoryColumns.ChangedByName,
+        HindsightHistoryColumns.CorrelationId,
+        HindsightHistoryColumns.Reason,
+        HindsightHistoryColumns.Extra,
+    ];
 
-    // Each row is one statement carrying the versioned + 5 context + operation + timestamp parameters
-    // and, for updates and deletes, the key parameters of the close CTE. 512 rows keeps even a very
-    // wide entity an order of magnitude under the 65535-parameter Bind limit; a batch is one
-    // round-trip however many statements it carries.
-    private const int RowsPerBatch = 512;
+    // The plan identifies a model's mappings. The helper also matters when a model is shared across
+    // service providers. Cache only the SQL and mappings, with neither a context nor values from a save.
+    private static readonly ConditionalWeakTable<TemporalWritePlan, ConditionalWeakTable<ISqlGenerationHelper, HistoryTemplates>> _templates = new();
 
     public static void Write(
-        DbContext context,
-        DateTimeOffset timestamp,
-        ChangeContext changeContext,
-        IReadOnlyList<PendingHistoryRow> rows)
+        DbContext context, DateTimeOffset timestamp, ChangeContext changeContext, IReadOnlyList<PendingHistoryRow> rows)
     {
         if (rows.Count == 0)
         {
@@ -53,32 +34,27 @@ internal static class HistoryRowWriter
         }
 
         var (connection, transaction, sqlHelper) = Resolve(context);
-        var templates = new TemplateCache(sqlHelper, changeContext);
-
         using var parameterFactory = connection.CreateCommand();
-
-        for (var start = 0; start < rows.Count; start += RowsPerBatch)
+        if (rows.Count == 1)
         {
-            var end = Math.Min(start + RowsPerBatch, rows.Count);
+            parameterFactory.Transaction = transaction;
+            PrepareSingle(parameterFactory, sqlHelper, rows[0], timestamp, changeContext);
+            parameterFactory.ExecuteNonQuery();
+            return;
+        }
 
+        for (var start = 0; start < rows.Count; start += TemporalValues.RowsPerBatch)
+        {
             using var batch = connection.CreateBatch();
             batch.Transaction = transaction;
-
-            for (var i = start; i < end; i++)
-            {
-                AppendRow(batch, parameterFactory, templates, rows[i], timestamp);
-            }
-
+            AppendCommands(batch, parameterFactory, sqlHelper, rows, timestamp, changeContext, start);
             batch.ExecuteNonQuery();
         }
     }
 
     public static async Task WriteAsync(
-        DbContext context,
-        DateTimeOffset timestamp,
-        ChangeContext changeContext,
-        IReadOnlyList<PendingHistoryRow> rows,
-        CancellationToken cancellationToken)
+        DbContext context, DateTimeOffset timestamp, ChangeContext changeContext,
+        IReadOnlyList<PendingHistoryRow> rows, CancellationToken cancellationToken)
     {
         if (rows.Count == 0)
         {
@@ -86,245 +62,165 @@ internal static class HistoryRowWriter
         }
 
         var (connection, transaction, sqlHelper) = Resolve(context);
-        var templates = new TemplateCache(sqlHelper, changeContext);
-
         await using var parameterFactory = connection.CreateCommand();
-
-        for (var start = 0; start < rows.Count; start += RowsPerBatch)
+        if (rows.Count == 1)
         {
-            var end = Math.Min(start + RowsPerBatch, rows.Count);
+            parameterFactory.Transaction = transaction;
+            PrepareSingle(parameterFactory, sqlHelper, rows[0], timestamp, changeContext);
+            await parameterFactory.ExecuteNonQueryAsync(cancellationToken);
+            return;
+        }
 
+        for (var start = 0; start < rows.Count; start += TemporalValues.RowsPerBatch)
+        {
             await using var batch = connection.CreateBatch();
             batch.Transaction = transaction;
-
-            for (var i = start; i < end; i++)
-            {
-                AppendRow(batch, parameterFactory, templates, rows[i], timestamp);
-            }
-
+            AppendCommands(batch, parameterFactory, sqlHelper, rows, timestamp, changeContext, start);
             await batch.ExecuteNonQueryAsync(cancellationToken);
         }
     }
 
-    private static (DbConnection Connection, DbTransaction? Transaction, ISqlGenerationHelper SqlHelper) Resolve(
-        DbContext context)
+    private static (DbConnection Connection, DbTransaction? Transaction, ISqlGenerationHelper SqlHelper) Resolve(DbContext context)
         => (context.Database.GetDbConnection(),
             context.Database.CurrentTransaction?.GetDbTransaction(),
             context.GetService<ISqlGenerationHelper>());
 
-    // Adds the one statement a pending row expands to onto the batch: a plain INSERT for an added
-    // entity; a "close previous version" CTE feeding the INSERT of the new version for updates and
-    // deletes. SQL text and column bindings come from the per-(type, state) template; only the values
-    // are per row. The timestamp parameter is referenced twice in the CTE form (the clamp and the
-    // no-open-version fallback) but bound once — Npgsql matches placeholders by name.
-    private static void AppendRow(
-        DbBatch batch,
-        DbCommand parameterFactory,
-        TemplateCache templates,
-        PendingHistoryRow row,
-        DateTimeOffset timestamp)
+    private static HistoryTemplates TemplatesFor(TemporalWritePlan plan, ISqlGenerationHelper sqlHelper)
+        => _templates.GetOrCreateValue(plan).GetOrAdd(sqlHelper, static (helper, key) => BuildTemplates(key, helper), plan);
+
+    private static void PrepareSingle(
+        DbCommand command, ISqlGenerationHelper sqlHelper, PendingHistoryRow row,
+        DateTimeOffset timestamp, ChangeContext changeContext)
     {
-        var template = templates.For(row);
-
-        var command = batch.CreateBatchCommand();
-        command.CommandText = template.Sql;
-
-        foreach (var binding in template.VersionedBindings)
-        {
-            command.Parameters.Add(Parameter(
-                parameterFactory, binding.ParameterName, row.Values.GetValueOrDefault(binding.ColumnName), binding.Mapping));
-        }
-
-        var contextValues = templates.ContextValues;
-        for (var i = 0; i < template.ContextBindings.Count; i++)
-        {
-            command.Parameters.Add(Parameter(
-                parameterFactory, template.ContextBindings[i].ParameterName, contextValues[i], template.ContextBindings[i].Mapping));
-        }
-
-        command.Parameters.Add(Parameter(parameterFactory, template.OperationParameter, template.Operation, mapping: null));
-        command.Parameters.Add(Parameter(parameterFactory, template.TimestampParameter, timestamp, mapping: null));
-
-        foreach (var key in template.KeyBindings)
-        {
-            command.Parameters.Add(Parameter(
-                parameterFactory, key.ParameterName, row.Values.GetValueOrDefault(key.ColumnName), key.Mapping));
-        }
-
-        batch.BatchCommands.Add(command);
+        var templates = TemplatesFor(row.Plan, sqlHelper);
+        var statement = templates.For(row.State);
+        command.CommandText = statement.SingleSql;
+        templates.Input.BindSingle(command, row);
+        BindSharedParameters(command.Parameters, command, templates, statement.Operation, timestamp, changeContext);
     }
 
-    private static DbParameter Parameter(
-        DbCommand factory, string name, object? value, RelationalTypeMapping? mapping)
+    private static void AppendCommands(
+        DbBatch batch, DbCommand parameterFactory, ISqlGenerationHelper sqlHelper,
+        IReadOnlyList<PendingHistoryRow> rows, DateTimeOffset timestamp, ChangeContext changeContext, int start)
     {
-        if (mapping is not null)
+        var end = Math.Min(start + TemporalValues.RowsPerBatch, rows.Count);
+        var index = start;
+        while (index < end)
         {
-            return mapping.CreateParameter(factory, name, value);
+            var row = rows[index];
+            var templates = TemplatesFor(row.Plan, sqlHelper);
+            var statement = templates.For(row.State);
+            var limit = Math.Min(index + statement.MaxRows, end);
+            var next = index + 1;
+            // Keep the original write order across types and operations. Within a group EF tracks
+            // one entry per full key. A partially excluded key can identify the same history chain
+            // on several entries, so those closes must remain separate statements.
+            while (next < limit && rows[next].Plan == row.Plan && rows[next].State == row.State)
+            {
+                next++;
+            }
+
+            var command = batch.CreateBatchCommand();
+            var values = templates.Input.BindBatch(command, parameterFactory, rows, index, next);
+            command.CommandText = templates.SqlBeforeInput + values + statement.SqlAfterInput;
+            BindSharedParameters(command.Parameters, parameterFactory, templates, statement.Operation, timestamp, changeContext);
+            batch.BatchCommands.Add(command);
+            index = next;
+        }
+    }
+
+    private static void BindSharedParameters(
+        DbParameterCollection parameters, DbCommand parameterFactory, HistoryTemplates templates,
+        short operation, DateTimeOffset timestamp, ChangeContext changeContext)
+    {
+        ReadOnlySpan<string?> values =
+            [changeContext.ChangedBy, changeContext.ChangedByName, changeContext.CorrelationId, changeContext.Reason, changeContext.Extra];
+        for (var i = 0; i < values.Length; i++)
+        {
+            var (name, mapping) = templates.ContextBindings[i];
+            parameters.Add(mapping.CreateParameter(parameterFactory, name, values[i]));
         }
 
-        var parameter = factory.CreateParameter();
+        AddParameter(parameters, parameterFactory, "@op", operation);
+        AddParameter(parameters, parameterFactory, "@ts", timestamp);
+    }
+
+    private static void AddParameter(DbParameterCollection parameters, DbCommand parameterFactory, string name, object value)
+    {
+        var parameter = parameterFactory.CreateParameter();
         parameter.ParameterName = name;
-        parameter.Value = value ?? DBNull.Value;
-        return parameter;
+        parameter.Value = value;
+        parameters.Add(parameter);
     }
 
-    // The change-context columns, in a fixed order, paired with their ChangeContext member. Written
-    // only on the INSERT of the new version (DESIGN.md D5); the "close previous version" UPDATE leaves
-    // the earlier row's context untouched.
-    private static IEnumerable<KeyValuePair<string, string?>> ContextColumns(ChangeContext changeContext)
+    private static HistoryTemplates BuildTemplates(TemporalWritePlan plan, ISqlGenerationHelper sqlHelper)
     {
-        yield return new(HindsightHistoryColumns.ChangedBy, changeContext.ChangedBy);
-        yield return new(HindsightHistoryColumns.ChangedByName, changeContext.ChangedByName);
-        yield return new(HindsightHistoryColumns.CorrelationId, changeContext.CorrelationId);
-        yield return new(HindsightHistoryColumns.Reason, changeContext.Reason);
-        yield return new(HindsightHistoryColumns.Extra, changeContext.Extra);
+        var historyType = plan.HistoryEntityType;
+        var table = sqlHelper.DelimitIdentifier(historyType.GetTableName()!, historyType.GetSchema());
+        var validFrom = sqlHelper.DelimitIdentifier(plan.PeriodStartColumn);
+        var validTo = sqlHelper.DelimitIdentifier(plan.PeriodEndColumn);
+        var operationColumn = sqlHelper.DelimitIdentifier(HindsightHistoryColumns.Operation);
+
+        var columns = plan.Columns.Select(versioned => new TemporalValues.Column(
+            versioned.Column, historyType.FindProperty(versioned.Column)!.GetRelationalTypeMapping())).ToList();
+        var input = new TemporalValues(columns);
+        var contextBindings = _contextColumns.Select((column, index) => (
+            "@c" + index.ToString(CultureInfo.InvariantCulture),
+            historyType.FindProperty(column)!.GetRelationalTypeMapping())).ToArray();
+        var insertColumns = string.Join(", ", columns.Select(column => sqlHelper.DelimitIdentifier(column.Name))
+            .Concat(_contextColumns.Select(column => sqlHelper.DelimitIdentifier(column))));
+        var insertValues = string.Join(", ", Enumerable.Range(0, columns.Count)
+            .Select(index => "i." + TemporalValues.ColumnName(index))
+            .Concat(contextBindings.Select(binding => binding.Item1)));
+        var insertInto = $"INSERT INTO {table} ({insertColumns}, {validFrom}, {validTo}, {operationColumn})";
+
+        var maxRows = input.RowsPerStatement(contextBindings.Length + 2);
+        var updateMaxRows = plan.KeyColumns.Count == plan.SourceEntityType.FindPrimaryKey()!.Properties.Count ? maxRows : 1;
+        var keyMatch = string.Join(" AND ", plan.KeyColumns.Select(key =>
+            $"h.{sqlHelper.DelimitIdentifier(key)} = i.{TemporalValues.ColumnName(columns.FindIndex(column => column.Name == key))}"));
+        var close = $"""
+            , closed AS (
+                UPDATE {table} AS h SET {validTo} = GREATEST(@ts, h.{validFrom} + INTERVAL '1 microsecond')
+                FROM input AS i WHERE {keyMatch} AND h.{validTo} = {Infinity}
+                RETURNING i.row_index, h.{validTo} AS closed_at
+            )
+            """;
+        // The scalar lookup also keeps the cardinality error if a chain has multiple open rows.
+        // Tombstones reuse the same clamped instant for both sides of their empty interval.
+        const string start = "COALESCE((SELECT closed_at FROM closed WHERE closed.row_index = i.row_index), @ts)";
+        var add = $" {insertInto} SELECT {insertValues}, @ts, {Infinity}, @op FROM input AS i ORDER BY i.row_index";
+        var update = close + $" {insertInto} SELECT {insertValues}, {start}, {Infinity}, @op FROM input AS i ORDER BY i.row_index";
+        var delete = close + $"""
+            , version_starts AS MATERIALIZED (SELECT i.*, {start} AS starts_at FROM input AS i)
+            {insertInto} SELECT {insertValues}, i.starts_at, i.starts_at, @op FROM version_starts AS i ORDER BY i.row_index
+            """;
+
+        var prefix = $"WITH input({input.ColumnNames}) AS (";
+        var singlePrefix = prefix + input.SingleRowSql;
+        return new HistoryTemplates(input, contextBindings, prefix,
+            new Statement(add, singlePrefix, HistoryOperation.Insert, maxRows),
+            new Statement(update, singlePrefix, HistoryOperation.Update, updateMaxRows),
+            new Statement(delete, singlePrefix, HistoryOperation.Delete, updateMaxRows));
     }
 
-    // One parameter name / column / type-mapping triple. <see cref="ColumnName"/> keys into
-    // <see cref="PendingHistoryRow.Values"/> for versioned and key columns; it is unused for context
-    // columns, whose values are call-global and taken positionally from
-    // <see cref="TemplateCache.ContextValues"/>.
-    private readonly record struct ColumnBinding(string ParameterName, string ColumnName, RelationalTypeMapping? Mapping);
-
-    // The invariant SQL and bindings for one (history entity type, state) within a SaveChanges. Built
-    // once by TemplateCache and reused for every pending row of that group. KeyBindings is empty for
-    // Added rows, whose statement has no close CTE.
-    private sealed class HistoryTemplate
+    private sealed record HistoryTemplates(
+        TemporalValues Input, (string Name, RelationalTypeMapping Mapping)[] ContextBindings, string SqlBeforeInput,
+        Statement Insert, Statement Update, Statement Delete)
     {
-        public required string Sql { get; init; }
-
-        public required string TimestampParameter { get; init; }
-
-        public required string OperationParameter { get; init; }
-
-        public required short Operation { get; init; }
-
-        public required List<ColumnBinding> VersionedBindings { get; init; }
-
-        public required List<ColumnBinding> ContextBindings { get; init; }
-
-        public required List<ColumnBinding> KeyBindings { get; init; }
-    }
-
-    // Builds and memoises one HistoryTemplate per (history entity type, state) for the current
-    // SaveChanges, and holds that call's change-context values — identical for every row it writes.
-    private sealed class TemplateCache(ISqlGenerationHelper sqlHelper, ChangeContext changeContext)
-    {
-        private readonly Dictionary<(IEntityType Type, EntityState State), HistoryTemplate> _templates = [];
-
-        public string?[] ContextValues { get; } = ContextColumns(changeContext).Select(c => c.Value).ToArray();
-
-        public HistoryTemplate For(PendingHistoryRow row)
+        public Statement For(EntityState state) => state switch
         {
-            var key = (row.HistoryEntityType, row.State);
-            if (!_templates.TryGetValue(key, out var template))
-            {
-                template = Build(row);
-                _templates.Add(key, template);
-            }
+            EntityState.Added => Insert,
+            EntityState.Modified => Update,
+            EntityState.Deleted => Delete,
+            _ => throw new UnreachableException(),
+        };
+    }
 
-            return template;
-        }
-
-        private HistoryTemplate Build(PendingHistoryRow row)
-        {
-            var historyType = row.HistoryEntityType;
-            var table = sqlHelper.DelimitIdentifier(historyType.GetTableName()!, historyType.GetSchema());
-            var validFrom = sqlHelper.DelimitIdentifier(row.PeriodStartColumn);
-            var validTo = sqlHelper.DelimitIdentifier(row.PeriodEndColumn);
-            var operationColumn = sqlHelper.DelimitIdentifier(HindsightHistoryColumns.Operation);
-            var timestampParameter = sqlHelper.GenerateParameterName("ts");
-            var operationParameter = sqlHelper.GenerateParameterName("op");
-
-            var columns = new List<string>(row.VersionedColumns.Count + 5);
-            var placeholders = new List<string>(row.VersionedColumns.Count + 5);
-            var versionedBindings = new List<ColumnBinding>(row.VersionedColumns.Count);
-
-            var index = 0;
-            foreach (var column in row.VersionedColumns.Select(versioned => versioned.Column))
-            {
-                var name = sqlHelper.GenerateParameterName("p" + index++);
-                columns.Add(sqlHelper.DelimitIdentifier(column));
-                placeholders.Add(name);
-                versionedBindings.Add(new ColumnBinding(
-                    name, column, historyType.FindProperty(column)!.GetRelationalTypeMapping()));
-            }
-
-            var contextBindings = new List<ColumnBinding>(5);
-            var contextIndex = 0;
-            foreach (var (column, _) in ContextColumns(changeContext))
-            {
-                var name = sqlHelper.GenerateParameterName("c" + contextIndex++);
-                columns.Add(sqlHelper.DelimitIdentifier(column));
-                placeholders.Add(name);
-                contextBindings.Add(new ColumnBinding(
-                    name, column, historyType.FindProperty(column)?.GetRelationalTypeMapping()));
-            }
-
-            var operation = row.State switch
-            {
-                EntityState.Added => HistoryOperation.Insert,
-                EntityState.Modified => HistoryOperation.Update,
-                EntityState.Deleted => HistoryOperation.Delete,
-                _ => throw new UnreachableException(),
-            };
-
-            var insertInto = $"INSERT INTO {table} ({string.Join(", ", columns)}, {validFrom}, {validTo}, {operationColumn})";
-            var valueList = string.Join(", ", placeholders);
-
-            if (row.State == EntityState.Added)
-            {
-                return new HistoryTemplate
-                {
-                    Sql = $"{insertInto} VALUES ({valueList}, {timestampParameter}, {Infinity}, {operationParameter})",
-                    TimestampParameter = timestampParameter,
-                    OperationParameter = operationParameter,
-                    Operation = (short)operation,
-                    VersionedBindings = versionedBindings,
-                    ContextBindings = contextBindings,
-                    KeyBindings = [],
-                };
-            }
-
-            var predicates = new List<string>(row.KeyColumns.Count + 1);
-            var keyBindings = new List<ColumnBinding>(row.KeyColumns.Count);
-
-            var keyIndex = 0;
-            foreach (var column in row.KeyColumns)
-            {
-                var name = sqlHelper.GenerateParameterName("k" + keyIndex++);
-                predicates.Add($"{sqlHelper.DelimitIdentifier(column)} = {name}");
-                keyBindings.Add(new ColumnBinding(
-                    name, column, historyType.FindProperty(column)!.GetRelationalTypeMapping()));
-            }
-
-            predicates.Add($"{validTo} = {Infinity}");
-
-            // Close the open version no earlier than 1µs after it started, whatever @ts says, and
-            // start the new version at exactly the instant the old one was closed with. When there
-            // is no open version to close (history that predates IsTemporal(), or a chain ended by a
-            // hand-written migration), the new version starts at @ts.
-            var closeSql =
-                $"UPDATE {table} SET {validTo} = GREATEST({timestampParameter}, {validFrom} + INTERVAL '1 microsecond') "
-                + $"WHERE {string.Join(" AND ", predicates)} RETURNING {validTo}";
-            var closedAt = $"COALESCE((SELECT {validTo} FROM closed), {timestampParameter})";
-
-            // valid_to for the new row: 'infinity' for an open version. A delete tombstone gets the
-            // empty interval [closed_at, closed_at) — it records the deletion and its context but never
-            // matches an AsOf predicate (valid_from <= t AND valid_to > t), so the entity has zero open
-            // versions afterwards (DESIGN.md D5).
-            var newValidTo = row.State == EntityState.Deleted ? closedAt : Infinity;
-
-            return new HistoryTemplate
-            {
-                Sql = $"WITH closed AS ({closeSql}) {insertInto} SELECT {valueList}, {closedAt}, {newValidTo}, {operationParameter}",
-                TimestampParameter = timestampParameter,
-                OperationParameter = operationParameter,
-                Operation = (short)operation,
-                VersionedBindings = versionedBindings,
-                ContextBindings = contextBindings,
-                KeyBindings = keyBindings,
-            };
-        }
+    private sealed class Statement(string sqlAfterInput, string singlePrefix, HistoryOperation operation, int maxRows)
+    {
+        public string SqlAfterInput { get; } = ")" + sqlAfterInput;
+        public string SingleSql { get; } = singlePrefix + ")" + sqlAfterInput;
+        public short Operation { get; } = (short)operation;
+        public int MaxRows { get; } = maxRows;
     }
 }

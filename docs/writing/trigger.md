@@ -64,7 +64,8 @@ and the trigger reads each value back with `current_setting('hindsight.changed_b
   empty ones included, so a later save never inherits an earlier one's reason.
 - `ExecuteUpdate`, `ExecuteDelete` and raw SQL do not go through `SaveChanges`. The trigger still
   records them, with `NULL` change-context columns.
-- The push costs one round trip per `SaveChanges`, about 3 ms on a 100-row update.
+- The push adds one round trip per `SaveChanges`. See the
+  [change-context benchmarks](/reference/benchmarks#change-context).
 
 Anyone who can connect to the database can set the same values before writing. See the
 [trust model](/writing/change-context#trust-model).

@@ -125,10 +125,12 @@ Two writers fill the history table, same contract:
 | Catches `ExecuteUpdate` / raw SQL / other writers | ❌ | ✅ |
 | Timestamp | `TimeProvider`, one per `SaveChanges` | `now()`, one per transaction |
 | Superuser needed | no | no — trigger functions need only table ownership |
+| Measured overhead on a 100-row `SaveChanges` | +4.4 to +8.0 ms | +5.6 to +6.8 ms |
 
 **Trigger** is recommended for production. Interceptor exists for environments where you cannot
-create trigger functions at all, and as a reference implementation. Full comparison, overhead
-numbers and how to switch: [Choosing a history writer](https://horesse.github.io/hindsight-efcore/latest/writing/history-writers).
+create trigger functions at all, and as a reference implementation. See
+[Choosing a history writer](https://horesse.github.io/hindsight-efcore/latest/writing/history-writers).
+The overhead figures compare both writers with plain EF Core 11. See the [benchmark results](https://horesse.github.io/hindsight-efcore/latest/reference/benchmarks).
 
 Adding a column to a temporal entity adds it to the history table in the same migration. **Removing a
 column never removes it from history** — it becomes nullable and stays, because old versions still

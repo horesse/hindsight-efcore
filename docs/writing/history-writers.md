@@ -28,13 +28,13 @@ writer only if the role that applies migrations cannot create functions and trig
 | Timestamp | `now()`, one per transaction | `TimeProvider`, one per `SaveChanges` |
 | Concurrent writers, clock skew | safe | safe, but a slower clock's version is dated by the faster one |
 | An update that sets a column to its current value | writes nothing | writes a version |
-| Extra cost of a delete | none | one `SELECT … FOR UPDATE` per `SaveChanges` |
+| Extra cost of a delete | none | one round trip for batched `SELECT … FOR UPDATE` |
 | Can fail after EF Core accepted the changes | no | yes, [handled](/writing/interceptor#if-the-history-write-fails) |
 | Needs | ownership of the table and `CREATE` on the schema | nothing beyond writing the tables |
-| Overhead on a 100-row `SaveChanges` | +2 to +6 ms | +7 to +16 ms |
+| Measured overhead on a 100-row `SaveChanges` | +5.6 to +6.8 ms | +4.4 to +8.0 ms |
 
-The overhead figures are from the [benchmarks](/reference/benchmarks); your numbers will differ, but
-the ratio holds.
+The overhead figures compare mean times with plain EF Core for inserts, updates and deletes in the
+[benchmarks](/reference/benchmarks).
 
 ## Differences you can observe
 

@@ -111,8 +111,8 @@ implementing `IChangeContextProvider`, called once per `SaveChanges`, registered
 `UseHindsight(h => h.WithChangeContext<T>())`. `db.WithReason("...")` overrides the reason for one
 call. `History<Policy>()` reads them back, newest first, tombstones included for deletes.
 
-This is an audit trail, not a tamper-proof log: the change context is asserted by the application, not
-enforced by the database. See [Change context](https://horesse.github.io/hindsight-efcore/latest/writing/change-context)
+The application supplies the actor and reason. Both writers need permission to modify history.
+See [Change context](https://horesse.github.io/hindsight-efcore/latest/writing/change-context)
 for the full contract and the [trust model](https://horesse.github.io/hindsight-efcore/latest/writing/change-context#trust-model).
 
 ## History

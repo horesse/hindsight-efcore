@@ -77,66 +77,59 @@ provider and points here.
 
 ## Writes that bypass `SaveChanges`
 
-`ExecuteUpdate`, `ExecuteDelete` and raw SQL never call the provider. Under the trigger writer they are
-recorded with `NULL` change-context columns; under the interceptor writer they are not recorded at all.
+`ExecuteUpdate`, `ExecuteDelete` and raw SQL never call the provider. The interceptor misses these
+writes. The trigger reads whatever change context is in the transaction when the statement runs.
+Normally the columns are `NULL`. A previous `SaveChanges` in the same transaction can leave its values
+in place until the transaction ends.
 
 ## Trust model
 
-The change-context columns are **asserted by the application, not guaranteed by the database**. Treat
-them like a `created_by` column that your application sets on an ordinary table.
+A history row can tell you which policy changed and what the application reported about the change.
+Whether you can trust the actor and whether you can detect a later edit are separate questions.
 
-- Under the interceptor writer, the values are parameters of an `INSERT` your application sends. They
-  are as trustworthy as your application code.
-- Under the trigger writer, they travel through `set_config('hindsight.*', …, true)`: an ordinary,
-  unauthenticated session setting. Anyone with a normal connection to the database can run
+| Who can write? | What you can rely on |
+|---|---|
+| An application that accidentally bypasses `SaveChanges` | An enabled Hindsight trigger covers ordinary row inserts, updates and deletes from other clients too. The interceptor only sees tracked saves. Neither writer records `TRUNCATE`. |
+| Someone with the application's database credentials | They can supply any `ChangedBy`, `ChangedByName`, `Reason`, `CorrelationId` or `Extra`. The [permissions the writer needs](/writing/trigger#privileges) also allow direct changes to history. |
+| A table owner or a PostgreSQL superuser | They can disable the trigger or alter history. Evidence you need to retain against that threat must leave their control. |
 
-  ```sql
-  SELECT set_config('hindsight.changed_by', 'someone-else', true);
-  UPDATE policies SET status = 'Active' WHERE id = 1;
-  ```
-
-  and the history row will show `changed_by = 'someone-else'`, indistinguishable from one your
-  application wrote.
-
-This is a deliberate trade-off: Hindsight assumes the application's database credentials are not
-shared with untrusted parties, and that direct access to the production database is controlled and
-audited by other means. If your threat model includes people with legitimate database access who must
-not be able to forge `changed_by`, add an independent control, such as row-level security, an external
-audit of direct database access, or the `db_session_user` column below.
+The interceptor sends change context as parameters. The trigger reads transaction-local settings
+such as `hindsight.changed_by`. A client with permission to update a policy can set those values too.
+If a row names Alice, use its correlation id to look up an independently recorded authorization
+event before attributing the change to her. Treat the correlation id itself as a claim.
 
 ## Database session user
 
-`WithDbSessionUser()` adds a second, defense-in-depth column PostgreSQL itself guarantees instead of
-the application asserting:
+Enable `WithDbSessionUser()` to distinguish a write from a support login from one made through the
+application's pooled login.
 
 <<< @/snippets/Configuration.cs#with-db-session-user
 
-| column | type | populated by |
-|---|---|---|
-| `db_session_user` | `text not null default session_user` | PostgreSQL's own `session_user`: the role that authenticated the connection which executed the write |
+Both writers omit `db_session_user` from their history inserts. PostgreSQL fills the column from
+`DEFAULT session_user`. For example, a row with `ChangedBy = "alice"` and `DbSessionUser = "api"`
+records the application's claim about Alice and the database session identity `api`. Anyone using
+the same login gets the same default.
 
-Unlike `changed_by` and the rest of the change context, `db_session_user` **cannot be forged** with
-`set_config` — it is filled in by PostgreSQL's own `DEFAULT session_user`, immune to anything the
-application or an attacker sends over the connection, in both writer modes and for
-`ExecuteUpdate`/`ExecuteDelete`/raw SQL under the trigger writer alike.
+- `SET ROLE` changes the effective role (`current_user`) and leaves `session_user` alone. A session
+  authenticated as a superuser can [change its session identity](https://www.postgresql.org/docs/17/sql-set-session-authorization.html).
+- Setting `hindsight.changed_by` leaves the default alone. A role with permission to supply
+  `db_session_user` on a direct history insert or update can still choose the stored value.
+- Adding the column to an existing history table gives old rows the migration session's identity.
+  The same applies to initial versions seeded by a migration. Those values identify the migration
+  session. The original login cannot be recovered from them.
+- `Version<T>.DbSessionUser` returns `null` for an entity that has not opted in. The opted-in column
+  is `text not null`. See [D16](/reference/design) for the mapping.
 
-- It answers a different question than `changed_by`: *which database role actually executed this
-  write*, not *which end user*. A pooled application connection's `session_user` is typically one
-  shared service role, so in practice `db_session_user` mostly confirms "yes, this came in through the
-  app's own role" — its value is in the negative case, catching a write that did *not*.
-- Only `session_user` is captured, never `current_user`. They differ under `SET ROLE` /
-  `SECURITY DEFINER` — `session_user` is who authenticated and cannot change without re-authenticating;
-  `current_user` can change mid-session, which would let it be spoofed the same way `changed_by` can.
-- It is **opt-in** (`IsTemporal(t => t.WithDbSessionUser())`), not part of the base history columns,
-  because it is not universally useful — see the pooled-connection point above — and because it is the
-  one history column shaped around PostgreSQL's own authentication rather than the application's.
-- It does not defend against someone who genuinely holds the application's own database credentials and
-  uses them from `psql` instead of through the app: `session_user` is unchanged either way. It only
-  catches a write that came in under a *different* role entirely.
-- On `Version<T>.DbSessionUser` it reads back `null` when the entity did not opt in — the column does
-  not exist on that entity's history table at all — never `null` for an opted-in entity's own stored
-  rows, since the database's `not null` constraint guarantees a value on every one of them.
+## Keeping independent evidence
 
-See [design decisions](/reference/design) (D16) for the full trust-model write-up and the mechanism
-that makes this "free": the column is populated by PostgreSQL's own `DEFAULT`, not by anything
-`HistoryRowWriter` or the trigger function explicitly writes.
+If a database administrator is in your threat model, send committed changes to a separately
+administered, append-only archive. Give the collector its own credentials. Track its last confirmed
+position, alert on gaps and lag, and reconcile the archive with the database after a restore.
+Export before [pruning history](/migrations/retention#pruning) and record approved cutoffs separately.
+
+A signed checkpoint binds a digest of archived events to a known position. A chain of
+hashes stored only with the history shares the same permissions and backup policy as the rows.
+Keep the signing key and the last accepted checkpoint outside the database administrator's control.
+Changes since that checkpoint remain unverified. A valid signature says nothing about an event
+omitted before capture or an incorrect `ChangedBy`. If the signing key is compromised, rely on
+independently retained evidence to establish which checkpoints you can still trust.

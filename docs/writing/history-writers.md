@@ -23,7 +23,7 @@ writer only if the role that applies migrations cannot create functions and trig
 | | [`HistoryWriter.Trigger`](/writing/trigger) | [`HistoryWriter.Interceptor`](/writing/interceptor) |
 |---|---|---|
 | Where history is written | a plpgsql trigger that the migration creates | a `SaveChangesInterceptor` in the application |
-| Records `ExecuteUpdate`, `ExecuteDelete`, raw SQL, other processes | ✅ (with `NULL` change context) | ❌ |
+| Records `ExecuteUpdate`, `ExecuteDelete`, raw SQL, other processes | ✅ (uses [transaction settings](/writing/change-context#writes-that-bypass-savechanges)) | ❌ |
 | Same transaction as the change | ✅ by construction | ✅ |
 | Timestamp | `now()`, one per transaction | `TimeProvider`, one per `SaveChanges` |
 | Concurrent writers, clock skew | safe | safe, but a slower clock's version is dated by the faster one |

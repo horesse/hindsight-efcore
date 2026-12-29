@@ -52,8 +52,8 @@ Each of these fails loudly, so you find out during development rather than from 
 
 ### Both writers
 
-- **Bulk writes have no change context.** Under the trigger writer, `ExecuteUpdate`, `ExecuteDelete`
-  and raw SQL are recorded with `NULL` change-context columns.
+- **Bulk writes bypass the change-context provider.** The trigger reads any settings still in scope
+  for the transaction. See [Writes that bypass SaveChanges](/writing/change-context#writes-that-bypass-savechanges).
 - **The writers differ in two observable ways**: the source of timestamps (`TimeProvider` or
   `now()`), and whether an update that sets a column to its current value writes a version. See
   [Choosing a history writer](/writing/history-writers#differences-you-can-observe).

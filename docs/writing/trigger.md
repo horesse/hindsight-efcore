@@ -4,10 +4,9 @@ order: 20
 
 # Trigger writer
 
-`HistoryWriter.Trigger` writes history inside PostgreSQL, with a trigger on the main table. Because it
-lives in the database, it sees every change to the table, whoever makes it: `SaveChanges`,
-`ExecuteUpdate`, `ExecuteDelete`, raw SQL, or another process. It is the recommended writer.
-
+`HistoryWriter.Trigger` runs in PostgreSQL on each row inserted, updated or deleted from the main
+table. It covers writes from `SaveChanges`, `ExecuteUpdate`, `ExecuteDelete`, raw SQL and other processes.
+It is the recommended writer.
 <<< @/snippets/GettingStarted.cs#register
 
 ## What the migration creates
@@ -62,12 +61,12 @@ and the trigger reads each value back with `current_setting('hindsight.changed_b
   meaning a provider is registered or `WithReason` is active. See [Transactions](/writing/transactions).
 - Inside a transaction you opened yourself, Hindsight pushes all five values on every `SaveChanges`,
   empty ones included, so a later save never inherits an earlier one's reason.
-- `ExecuteUpdate`, `ExecuteDelete` and raw SQL do not go through `SaveChanges`. The trigger still
-  records them, with `NULL` change-context columns.
+- `ExecuteUpdate`, `ExecuteDelete` and raw SQL bypass the provider. They inherit any change context
+  already set in their transaction. Otherwise the context columns are `NULL`.
 - The push adds one round trip per `SaveChanges`. See the
   [change-context benchmarks](/reference/benchmarks#change-context).
 
-Anyone who can connect to the database can set the same values before writing. See the
+A client with write access can supply the same settings. See the
 [trust model](/writing/change-context#trust-model).
 
 ## Schema changes
@@ -78,9 +77,31 @@ definition itself does not change. See [Evolving a temporal entity](/migrations/
 
 ## Privileges
 
-The role that applies migrations needs to own the main table, to create the trigger, and to have
-`CREATE` on the schema, to create the function. No superuser, no extension. If policy forbids that, use
-the [interceptor writer](/writing/interceptor).
+Use a separate migration role to own the main table, history table and trigger function. It needs
+`CREATE` on the schema to create the function. Give the application role schema `USAGE` and only
+the operations it needs on the main table. Keep ownership, `TRIGGER`, `TRUNCATE` and schema `CREATE`
+away from that role, including through inherited grants and `PUBLIC`. Use trusted schemas in the
+[search path](https://www.postgresql.org/docs/17/ddl-schemas.html#DDL-SCHEMAS-PATH).
+
+The generated function runs with the [caller's privileges](https://www.postgresql.org/docs/17/sql-createfunction.html).
+For the `policies` example above, a role that inserts, updates and deletes policies needs these
+[history table privileges](https://www.postgresql.org/docs/17/ddl-priv.html) even if it never queries history.
+
+| Privilege on `policies_history` | What the trigger uses it for |
+|---|---|
+| `INSERT` on the versioned columns, period endpoints, operation and five change-context columns | Write a version or a delete marker. PostgreSQL supplies `history_id` and the optional `db_session_user`. |
+| `SELECT` on `id`, `valid_from` and `valid_to` | Find the open version and calculate its closing time. Include every key column for a composite key. |
+| `UPDATE` on `valid_to` | Close the open version. |
+
+These grants also let the application role insert history directly and change period ends. A
+read-only grant on history makes normal trigger writes fail. Test the grants under the runtime login
+after each schema change, especially when a migration adds a versioned column.
+
+Give an audit reader `SELECT` on the history it needs. Keep history deletion and partition management
+with a separate [retention job](/migrations/retention#pruning). Monitor ownership, grants, trigger
+definitions, enabled state and function bodies. Send alerts outside the database. Keep backups under
+separate credentials and test restoring the main tables, history and triggers together. See the
+[trust model](/writing/change-context#trust-model) for independent evidence.
 
 ## Failures
 

@@ -974,34 +974,33 @@ identity change is.
 
 ## D16. Change-context trust model, and the opt-in `db_session_user` audit column
 
-**Documented, 2026-09-12** (see `docs/writing/change-context.md` → Trust model): the change-context
-columns (`changed_by`, `changed_by_name`, `correlation_id`, `reason`, `extra`) are not tamper-resistant
-against anything with an ordinary database connection. Under `HistoryWriter.Trigger` in particular,
-they round-trip through `set_config('hindsight.*', ..., true)` / `current_setting(...)` — a
-transaction-local session setting with no authentication behind it. Any session with the same
-(non-superuser) database privileges as the application can run
-`SELECT set_config('hindsight.changed_by', 'someone-else', true)` immediately before its own `UPDATE`
-and produce a history row indistinguishable from one the application wrote. This was always implied by
-D3 (the application is trusted; the trigger cannot itself authenticate anything) but was never spelled
-out for a reader coming from the "audit trail" / "who did it" framing D5 uses. Fixed as a docs-only
-change; no code changed.
+**Documented, 2026-09-12.** The application supplies `changed_by`, `changed_by_name`, `correlation_id`,
+`reason` and `extra`. The trigger reads transaction-local settings that any session with permission to
+write the main row can supply. The interceptor binds the values as parameters. Neither authenticates
+the end user. See the trust model in `docs/writing/change-context.md`.
 
-**Should Hindsight also capture something PostgreSQL itself guarantees, as a second, defense-in-depth
-column? Resolved, 2026-09-17: yes, as an opt-in column.**
+**Capture the database session identity as a second, opt-in column (2026-09-17).** Both writers
+omit `db_session_user` from their inserts. PostgreSQL supplies `text not null default session_user`.
+This distinguishes a support login from a shared service login. Anyone using the service credentials
+gets the same value as the service. A default supplies an omitted value, so direct history writes
+with sufficient column privileges can supply their own value.
 
-`session_user` (no-arg, stable for the life of a session, guaranteed by PostgreSQL's own connection
-authentication — immune to `set_config`) is the natural candidate. Shipped shape:
-an **additional** fixed history column — `db_session_user text not null default session_user` —
-alongside (not replacing) the existing application-supplied columns. It answers a different question
-than `changed_by`: "which database role/connection actually executed this write", not "which end
-user". The two are usually different values in practice — a pooled application connection's
-`session_user` is typically one shared service role, so `db_session_user` mostly tells you "yes, this
-came in through the app's own role" rather than naming a human; its value is in the negative case,
-catching a write that did *not* come through that role at all. Not a substitute for the docs fix above:
-it narrows what an attacker with the application's own stolen credentials can fake (nothing —
-`session_user` is exactly the role they authenticated as), but does nothing against someone who
-genuinely holds the application's credentials and abuses them from `psql` instead of through the app,
-since `session_user` is unchanged either way.
+**Audit protection ([#106](https://github.com/horesse/hindsight-efcore/issues/106)).** Keep the
+history contract and public API as they are for this major release. The generated trigger runs as the
+invoker. It needs to insert versions and update `valid_to` on earlier versions (D5). The interceptor
+issues those writes directly. Both rely on a trusted writing role. Separate ownership and narrow grants
+limit accidental damage, but a compromised runtime role can still write history and supply arbitrary
+change context. A table owner can disable capture. See the trigger privileges and trust model in
+`docs/writing/trigger.md` and `docs/writing/change-context.md`.
+
+Keep independent evidence in the deployment. A hash chain stored alongside the rows shares their
+trust boundary. Closing an interval updates a row, retention removes rows (D19), and migrations can
+seed history without an application event (D6). A chain over stored rows would need rules for all three.
+An application callback would also miss writes from other processes (D4) and could publish a change
+before its transaction commits. Use an independent consumer of committed changes when those guarantees
+matter. The deployment controls archive retention, signing keys, checkpoint frequency and recovery
+after an interrupted export. Revisit an export API when a concrete consumer needs a contract for
+commit order, replay and pruning that it cannot get from PostgreSQL.
 
 **Final shape, resolving the two open points below:**
 
@@ -1011,12 +1010,10 @@ since `session_user` is unchanged either way.
    opt-in" in favor of opt-in, per the reasoning above: a pooled connection's `session_user` is usually
    one shared service role, not a human identity, so the column is not universally useful and every
    history table should not pay for it by default.
-2. **`current_user` is not captured, only `session_user`.** They differ under `SET ROLE` /
-   `SECURITY DEFINER` functions — `session_user` is who actually authenticated, `current_user` is whose
-   privileges the statement currently runs with. `session_user` is the one that matters for this threat
-   model since it cannot be changed within a session without re-authenticating; `current_user` can be,
-   which would let exactly the kind of `psql`-wielding credential holder this column cannot stop also
-   spoof the extra column, defeating its own purpose.
+2. **Capture `session_user`.** It usually identifies the login that authenticated the connection.
+   `SET ROLE` and `SECURITY DEFINER` functions can change the effective role (`current_user`) while
+   preserving the session identity. An initially authenticated superuser can change the latter with
+   `SET SESSION AUTHORIZATION`.
 3. **The column name is reserved unconditionally**, in `HistoryEntityTypeConvention
    .ValidateReservedColumnNames`'s `reservedColumns` — whether or not a given entity opts in — so a
    source property named `db_session_user` is rejected the same way `reason` or `extra` are, rather than

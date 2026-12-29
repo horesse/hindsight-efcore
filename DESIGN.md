@@ -82,7 +82,7 @@ Revisit if: a column kind still diverges after mirroring (ranges, composite/enum
   starts 1µs after the previous one, later than the instant the (behind) clock reported. Two app
   instances with skewed clocks therefore never overlap, but the version the slower clock writes is
   dated by the faster one; cross-instance ordering is only as good as the clocks. `ExecuteUpdate`/raw
-  SQL bypass it. This is the default writer.
+  SQL bypass it. This is the current default writer. D20 plans the change to `Trigger`.
 - `Trigger` (implemented 2026-09-11): `CREATE OR REPLACE FUNCTION <history_table>_write()` +
   `CREATE OR REPLACE TRIGGER <history_table>_trg AFTER INSERT OR UPDATE OR DELETE` on the main table,
   emitted into the migration from the same annotations by a decorator over the provider's
@@ -576,8 +576,8 @@ exact prerelease version through its manual workflow. Publishing uses nuget.org 
 (OIDC) behind a reviewed `nuget` environment.
 Package validation (`EnablePackageValidation`) and PublicAPI analyzers guard the public surface.
 
-**Default writer milestone.** Track any proposed change to the default writer in a major release
-milestone (see Open questions). Such a change needs its own migration note in the upgrade guide.
+**Default writer milestone.** Track the switch to `Trigger` (D20) in a major release milestone.
+Ship the migration instructions in the upgrade guide with the default change.
 
 **Supported versions.** Hindsight 11.0 targets `net11.0` and supports the EF Core and Npgsql 11.x
 lines. `Directory.Packages.props` sets the EF Core floor at 11.0.1, the current stable patch at the
@@ -1350,44 +1350,50 @@ Revisit if: users need a generated partitioned table (then an annotation such as
 `History<T>()` need to signal truncation in-band; or EF Core gains an interception point for reader
 errors, which would allow an `InvalidOperationException` consistently.
 
-## Open questions (resolve in the spike, then move up)
+## D20. Trigger as the default history writer — planned for a future major release
 
-### Should `HistoryWriter.Trigger` become the default in a future major release? — opened 2026-09-12
+Make `UseHindsight()` select `HistoryWriter.Trigger` by default. `Trigger` records changes from
+`ExecuteUpdate`, `ExecuteDelete`, raw SQL and other processes (D4), and uses PostgreSQL `now()` as
+the transaction timestamp (D3). Keep `HistoryWriter.Interceptor` available as an explicit choice
+for applications that use `TimeProvider` or whose migration role cannot create functions and triggers.
+Implementation is tracked in [#74](https://github.com/horesse/hindsight-efcore/issues/74).
 
-Not decided. `HistoryWriter.Interceptor` is `= 0` and therefore what `UseHindsight()` gives a caller
-who never calls `UseHistoryWriter(...)` — see `Infrastructure/HindsightOptionsExtension.cs`. D3
-already recommends `Trigger` in production and README/`docs/writing/history-writers.md` say so too,
-but the silent default is still the structurally weaker writer.
+**Why existing databases need a cutover.** A PostgreSQL 17 probe with the current writers found
+that changing only `UseHistoryWriter(...)` produces zero migration operations. A Trigger-configured
+`SaveChanges` against that schema can commit with no history. Installing the trigger while an
+Interceptor instance is still writing can add two versions for one update, because the trigger
+writes during the statement and the interceptor writes after it.
 
-**The case for switching.** `Trigger` has no known correctness gap versus `Interceptor`: it is immune
-to the clock-skew and backwards-clock exposure D3 documents for `Interceptor` (timestamps come from
-`now()` inside the writing transaction, not an application `TimeProvider` that can disagree across
-instances), and it sees `ExecuteUpdate` / `ExecuteDelete` / raw SQL / other-process writes (D4), which
-`Interceptor` structurally cannot. A new user who never reads the writer comparison table currently
-gets the weaker guarantees by default; that is exactly the kind of trap rule 2 exists to avoid at the
-API level, not just in prose.
+**Required migration and startup check.** Before running in Trigger mode, an existing database
+without the expected Hindsight triggers must apply an explicit migration that installs them. A
+database that already has the expected triggers enabled needs no additional migration. At application
+startup in Trigger mode, check the actual PostgreSQL schema. If any temporal table is missing its
+expected trigger or has it disabled, fail startup before serving traffic or starting background jobs.
+The error identifies the affected tables and tells the operator to apply the trigger migration.
+Creating and applying migrations must remain possible before the triggers are installed.
 
-**The case for keeping `Interceptor` as the default.** D3 already names `Interceptor`'s one legitimate
-remaining use case: "environments where trigger creation is forbidden by policy" — some managed
-PostgreSQL setups and some organizations' database-permission policies do not grant an application
-role `CREATE FUNCTION` / `CREATE TRIGGER`, only `SELECT`/`INSERT`/`UPDATE`/`DELETE` on specific tables.
-For those callers, `Trigger` is not just non-default, it is unusable, and a default flip would turn
-`UseHindsight()` alone into a runtime failure on `dotnet ef migrations add` (a `CREATE FUNCTION` the
-role can't execute) for anyone in that position who upgrades without reading the release notes.
+**Cutover with a brief write pause.** Existing deployments can pin
+`UseHistoryWriter(HistoryWriter.Interceptor)` before upgrading and schedule the database cutover
+separately. When switching an existing database from Interceptor to Trigger, follow these steps.
 
-**The migration path this needs, if we do it.** Flipping the default is a breaking behavior change
-(D11: MinVer semver from git tags). An existing user who upgrades to a version with the new default
-and has no explicit `UseHistoryWriter(...)` call would silently (a) start getting
-`now()` timestamps instead of `TimeProvider` ones (breaks any test or code that reasoned about
-injected time), and (b) get trigger DDL — `CREATE FUNCTION` / `CREATE TRIGGER` — injected into their
-*next* `dotnet ef migrations add`, which they did not ask for and which may fail outright if their
-migration role lacks the privilege. A bare "default changed" line in the release notes is not enough.
-The upgrade guide (`docs/reference/upgrading.md`) needs a section explaining the change. "This release
-changes the default `HistoryWriter` from `Interceptor` to `Trigger`. If you never called `UseHistoryWriter(...)`
-explicitly, upgrading will change your history's timestamp source from `TimeProvider` to `now()` and
-add trigger DDL to your next migration. If you need to defer this — including if your database role
-cannot create functions or triggers — pin `UseHistoryWriter(HistoryWriter.Interceptor)` explicitly
-before upgrading."
+1. Pause writes to the affected temporal tables from every writer, including background jobs, and
+   wait for in-flight write transactions to finish.
+2. Apply an explicit, transactional migration that installs the Hindsight functions and triggers
+   on the existing tables. Keep existing history rows and their periods intact and skip reseeding.
+3. Configure all application writers to use `Trigger`. Start the application and resume writes only
+   after the startup check succeeds.
 
-Revisit when a major release milestone explicitly includes the default writer decision (D11). If the
-default changes, ship the upgrade guide in the same release.
+The startup check protects new instances. It cannot stop an Interceptor instance that is already
+running, so draining the old writers before installing the triggers is required.
+
+To roll back to `Interceptor`, pause and drain writes again, remove the triggers with a compensating
+migration, and confirm the application writer configuration before resuming writes. Use the same
+history tables and preserve the versions written during the rollout.
+
+**Before shipping.** Cover startup with missing, disabled and enabled triggers, plus the cutover and
+rollback, with Testcontainers. Verify that migrations can run before the startup check passes and
+snapshot the migration DDL with Verify. Check the number of versions per change, the continuity of
+the half-open periods `[valid_from, valid_to)`, the open version ending at `'infinity'`, and the
+delete tombstone. Document the required migration, startup error, write pause, explicit Interceptor
+pin and change from `TimeProvider` to `now()` in `docs/reference/upgrading.md` and
+`docs/writing/history-writers.md` in the same release as the default change.

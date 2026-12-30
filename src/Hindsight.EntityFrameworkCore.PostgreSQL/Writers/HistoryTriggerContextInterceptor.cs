@@ -57,7 +57,7 @@ internal sealed class HistoryTriggerContextInterceptor : SaveChangesInterceptor,
     public override InterceptionResult<int> SavingChanges(
         DbContextEventData eventData, InterceptionResult<int> result)
     {
-        if (eventData.Context is { } context && IsEnabled(context))
+        if (!result.HasResult && eventData.Context is { } context && IsEnabled(context))
         {
             Push(context);
         }
@@ -70,7 +70,7 @@ internal sealed class HistoryTriggerContextInterceptor : SaveChangesInterceptor,
         InterceptionResult<int> result,
         CancellationToken cancellationToken = default)
     {
-        if (eventData.Context is { } context && IsEnabled(context))
+        if (!result.HasResult && eventData.Context is { } context && IsEnabled(context))
         {
             await PushAsync(context, cancellationToken);
         }
@@ -109,18 +109,6 @@ internal sealed class HistoryTriggerContextInterceptor : SaveChangesInterceptor,
         return result;
     }
 
-    public override void SaveChangesCanceled(DbContextEventData eventData)
-    {
-        EndRetriable(eventData.Context);
-        base.SaveChangesCanceled(eventData);
-    }
-
-    public override Task SaveChangesCanceledAsync(DbContextEventData eventData, CancellationToken cancellationToken = default)
-    {
-        EndRetriable(eventData.Context);
-        return base.SaveChangesCanceledAsync(eventData, cancellationToken);
-    }
-
     public override int SavedChanges(SaveChangesCompletedEventData eventData, int result)
     {
         EndRetriable(eventData.Context);
@@ -154,37 +142,34 @@ internal sealed class HistoryTriggerContextInterceptor : SaveChangesInterceptor,
         return await base.SavedChangesAsync(eventData, result, cancellationToken);
     }
 
-    public override void SaveChangesFailed(DbContextErrorEventData eventData)
-    {
-        EndRetriable(eventData.Context);
-        if (eventData.Context is { } context && _pending.TryGetValue(context, out var owned))
-        {
-            _pending.Remove(context);
-            owned.TransactionOutcome.OwnedTransaction?.Rollback();
-            owned.TransactionOutcome.OwnedTransaction?.Dispose();
-            owned.TransactionOutcome.CloseAmbientConnection(context);
-        }
+    public override void SaveChangesCanceled(DbContextEventData eventData)
+        => Abort(eventData.Context);
 
-        base.SaveChangesFailed(eventData);
+    public override Task SaveChangesCanceledAsync(DbContextEventData eventData, CancellationToken cancellationToken = default)
+        => AbortAsync(eventData.Context);
+
+    public override void SaveChangesFailed(DbContextErrorEventData eventData)
+        => Abort(eventData.Context);
+
+    public override Task SaveChangesFailedAsync(DbContextErrorEventData eventData, CancellationToken cancellationToken = default)
+        => AbortAsync(eventData.Context);
+
+    private void Abort(DbContext? context)
+    {
+        EndRetriable(context);
+        if (context is not null && _pending.Remove(context, out var state))
+        {
+            state.TransactionOutcome.Abort(context);
+        }
     }
 
-    public override async Task SaveChangesFailedAsync(
-        DbContextErrorEventData eventData, CancellationToken cancellationToken = default)
+    private async Task AbortAsync(DbContext? context)
     {
-        EndRetriable(eventData.Context);
-        if (eventData.Context is { } context && _pending.TryGetValue(context, out var owned))
+        EndRetriable(context);
+        if (context is not null && _pending.Remove(context, out var state))
         {
-            _pending.Remove(context);
-            if (owned.TransactionOutcome.OwnedTransaction is { } transaction)
-            {
-                await transaction.RollbackAsync(cancellationToken);
-                await transaction.DisposeAsync();
-            }
-
-            await owned.TransactionOutcome.CloseAmbientConnectionAsync(context);
+            await state.TransactionOutcome.AbortAsync(context);
         }
-
-        await base.SaveChangesFailedAsync(eventData, cancellationToken);
     }
 
     private static bool IsEnabled(DbContext context)
@@ -219,9 +204,7 @@ internal sealed class HistoryTriggerContextInterceptor : SaveChangesInterceptor,
         }
         catch
         {
-            transactionOutcome.OwnedTransaction?.Rollback();
-            transactionOutcome.OwnedTransaction?.Dispose();
-            transactionOutcome.CloseAmbientConnection(context);
+            transactionOutcome.Abort(context);
             throw;
         }
 
@@ -259,13 +242,7 @@ internal sealed class HistoryTriggerContextInterceptor : SaveChangesInterceptor,
         }
         catch
         {
-            if (transactionOutcome.OwnedTransaction is { } transaction)
-            {
-                await transaction.RollbackAsync(cancellationToken);
-                await transaction.DisposeAsync();
-            }
-
-            await transactionOutcome.CloseAmbientConnectionAsync(context);
+            await transactionOutcome.AbortAsync(context);
             throw;
         }
 

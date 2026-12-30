@@ -52,10 +52,16 @@ mode itself.
 2. **The save runs** as usual.
 3. **After the save**, when store-generated keys are known, it writes history in batches of up to
    512 rows. Consecutive rows of the same entity type and operation share a SQL statement:
-   - `Added`: inserts an open version;
-   - `Modified`: closes the open version and inserts the new one;
-   - `Deleted`: closes the open version and inserts a tombstone.
+   - `Added` inserts an open version.
+   - `Modified` closes the open version and copies the stored row by full primary key in the same
+     statement. An update that attaches only an ID and changes one property preserves the other
+     stored values. The application role needs read access to the versioned source columns.
+   - `Deleted` closes the open version and inserts a tombstone.
 4. It commits the transaction if it opened it.
+
+If another interceptor suppresses the entire save, Hindsight discards the pending history even if
+the interceptor reports a positive count. When a deleted key is reused, the new period starts
+no earlier than the previous deletion. Both writers read the history key and period columns on insert.
 
 The open version is closed at `GREATEST(@timestamp, valid_from + interval '1 microsecond')`, the same
 clamp as the trigger writer. A save that captured its timestamp and then waited for a row lock, or a

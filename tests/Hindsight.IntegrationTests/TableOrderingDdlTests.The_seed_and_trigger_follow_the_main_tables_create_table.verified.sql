@@ -50,7 +50,7 @@ DECLARE
 BEGIN
     IF (TG_OP = 'INSERT') THEN
         INSERT INTO nodes_history (category_id, id, name, parent_id, valid_from, valid_to, operation, changed_by, changed_by_name, correlation_id, reason, extra)
-        VALUES (NEW.category_id, NEW.id, NEW.name, NEW.parent_id, _now, 'infinity'::timestamp with time zone, 1, _changed_by, _changed_by_name, _correlation_id, _reason, _extra);
+        VALUES (NEW.category_id, NEW.id, NEW.name, NEW.parent_id, GREATEST(_now, (SELECT valid_to FROM nodes_history WHERE id = NEW.id AND valid_to <> 'infinity'::timestamp with time zone ORDER BY valid_from DESC LIMIT 1)), 'infinity'::timestamp with time zone, 1, _changed_by, _changed_by_name, _correlation_id, _reason, _extra);
         RETURN NEW;
     ELSIF (TG_OP = 'UPDATE') THEN
         IF (NEW.category_id, NEW.id, NEW.name, NEW.parent_id) IS NOT DISTINCT FROM (OLD.category_id, OLD.id, OLD.name, OLD.parent_id) THEN

@@ -11,7 +11,7 @@ DECLARE
 BEGIN
     IF (TG_OP = 'INSERT') THEN
         INSERT INTO policies_history (id, number, premium, status, valid_from, valid_to, operation, changed_by, changed_by_name, correlation_id, reason, extra)
-        VALUES (NEW.id, NEW.number, NEW.premium, NEW.status, _now, 'infinity'::timestamp with time zone, 1, _changed_by, _changed_by_name, _correlation_id, _reason, _extra);
+        VALUES (NEW.id, NEW.number, NEW.premium, NEW.status, GREATEST(_now, (SELECT valid_to FROM policies_history WHERE id = NEW.id AND valid_to <> 'infinity'::timestamp with time zone ORDER BY valid_from DESC LIMIT 1)), 'infinity'::timestamp with time zone, 1, _changed_by, _changed_by_name, _correlation_id, _reason, _extra);
         RETURN NEW;
     ELSIF (TG_OP = 'UPDATE') THEN
         IF (NEW.id, NEW.number, NEW.premium, NEW.status) IS NOT DISTINCT FROM (OLD.id, OLD.number, OLD.premium, OLD.status) THEN

@@ -1,4 +1,6 @@
+using System.Data.Common;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Storage;
 using Npgsql;
 
@@ -15,6 +17,149 @@ namespace Hindsight.IntegrationTests;
 public sealed class InterceptorHistoryWriterTests(PostgresFixture postgres)
 {
     private static readonly DateTimeOffset _t0 = new(2026, 1, 1, 8, 0, 0, TimeSpan.Zero);
+
+    [Theory]
+    [InlineData(HistoryWriter.Interceptor, false)]
+    [InlineData(HistoryWriter.Interceptor, true)]
+    [InlineData(HistoryWriter.Trigger, false)]
+    [InlineData(HistoryWriter.Trigger, true)]
+    public async Task Cancelled_save_releases_only_owned_transactions(HistoryWriter writer, bool callerOwns)
+    {
+        await using var h = await CreateAsync(writer, $"cancel_{writer}_{callerOwns}", new MutableTimeProvider(_t0));
+        await using var db = new PolicyContext(new DbContextOptionsBuilder<PolicyContext>()
+            .UseNpgsql(h.ConnectionString).EnableServiceProviderCaching(false)
+            .UseHindsight(hb => hb.UseHistoryWriter(writer))
+            .AddInterceptors(new CancelCommand()).Options);
+        using var reason = db.WithReason("cancel test");
+        await using var tx = callerOwns ? await db.Database.BeginTransactionAsync(Ct) : null;
+        db.Add(NewPolicy());
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => db.SaveChangesAsync(Ct));
+        Assert.Same(tx, db.Database.CurrentTransaction);
+    }
+
+    private sealed class CancelCommand : DbCommandInterceptor
+    {
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+            => throw new OperationCanceledException(cancellationToken);
+    }
+
+    [Theory]
+    [InlineData(0, true)]
+    [InlineData(7, false)]
+    public async Task Suppressed_save_has_no_history(int count, bool useAsync)
+    {
+        await using var h = await CreateAsync(HistoryWriter.Interceptor, $"suppressed_{count}", new MutableTimeProvider(_t0));
+        await using var db = new PolicyContext(new DbContextOptionsBuilder<PolicyContext>()
+            .UseNpgsql(h.ConnectionString).EnableServiceProviderCaching(false)
+            .UseHindsight(hb => hb.UseHistoryWriter(HistoryWriter.Interceptor))
+            .AddInterceptors(new SuppressSave(count)).Options);
+        var policy = NewPolicy();
+        policy.Id = 42;
+        db.Add(policy);
+        Assert.Equal(count, useAsync ? await db.SaveChangesAsync(Ct) : db.SaveChanges());
+        Assert.Null(db.Database.CurrentTransaction);
+        Assert.False(await db.Policies.AnyAsync(Ct));
+        Assert.Empty(await ReadHistoryAsync(h.ConnectionString, 42));
+    }
+
+    private sealed class SuppressSave(int count) : SaveChangesInterceptor
+    {
+        public override InterceptionResult<int> SavingChanges(DbContextEventData eventData, InterceptionResult<int> result)
+            => InterceptionResult<int>.SuppressWithResult(count);
+
+        public override ValueTask<InterceptionResult<int>> SavingChangesAsync(DbContextEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
+            => ValueTask.FromResult(InterceptionResult<int>.SuppressWithResult(count));
+    }
+
+    [Fact]
+    public async Task Partial_update_preserves_stored_number()
+    {
+        await using var h = await CreateAsync(HistoryWriter.Interceptor, nameof(Partial_update_preserves_stored_number), new MutableTimeProvider(_t0));
+        h.Db.Policies.Add(NewPolicy());
+        await h.Db.SaveChangesAsync(Ct);
+        h.Db.ChangeTracker.Clear();
+        var stub = new Policy { Id = 1, Premium = 200m };
+        h.Db.Attach(stub).Property(p => p.Premium).IsModified = true;
+        await h.Db.SaveChangesAsync(Ct);
+        var actual = await h.Db.Policies.AsNoTracking().SingleAsync(Ct);
+        var versions = await ReadHistoryAsync(h.ConnectionString, 1);
+        AssertWellFormedChain(versions);
+        Assert.Equal(2, versions.Count);
+        Assert.Equal("ACME-1", actual.Number);
+        Assert.Equal(actual.Number, versions[1].Number);
+        Assert.Equal(200m, versions[1].Premium);
+    }
+
+    [Fact]
+    public async Task Batched_partial_updates_keep_each_stored_number_across_the_batch_boundary()
+    {
+        await using var h = await CreateAsync(HistoryWriter.Interceptor, "partial_batch", new MutableTimeProvider(_t0));
+        var policies = Enumerable.Range(1, 513).Select(i => NewPolicy($"ACME-{i}")).ToArray();
+        h.Db.AddRange(policies);
+        await h.Db.SaveChangesAsync(Ct);
+        h.Db.ChangeTracker.Clear();
+
+        foreach (var policy in policies)
+        {
+            var stub = new Policy { Id = policy.Id, Premium = policy.Id + 200m };
+            h.Db.Attach(stub).Property(p => p.Premium).IsModified = true;
+        }
+
+        h.Db.SaveChanges();
+
+        var current = await h.Db.Policies.AsOf(_t0.AddTicks(10)).OrderBy(p => p.Id).ToListAsync(Ct);
+        Assert.Equal(policies.Length, current.Count);
+        foreach (var policy in current)
+        {
+            Assert.Equal($"ACME-{policy.Id}", policy.Number);
+            Assert.Equal(policy.Id + 200m, policy.Premium);
+        }
+    }
+
+    [Fact]
+    public async Task Duplicate_open_versions_abort_the_update()
+    {
+        await using var h = await CreateAsync(HistoryWriter.Interceptor, "duplicate_open", new MutableTimeProvider(_t0));
+        var policy = NewPolicy();
+        h.Db.Add(policy);
+        await h.Db.SaveChangesAsync(Ct);
+        await h.Db.Database.ExecuteSqlRawAsync("""
+            INSERT INTO policies_history (id, number, status, premium, tags, metadata, valid_from, valid_to, operation)
+            SELECT id, number, status, premium, tags, metadata, valid_from, valid_to, operation FROM policies_history
+            """, Ct);
+
+        policy.Premium = 200m;
+        var error = await Assert.ThrowsAsync<PostgresException>(() => h.Db.SaveChangesAsync(Ct));
+        Assert.Equal(PostgresErrorCodes.NotNullViolation, error.SqlState);
+        Assert.Equal(100m, (await h.Db.Policies.AsNoTracking().SingleAsync(Ct)).Premium);
+        Assert.Equal(2, (await ReadHistoryAsync(h.ConnectionString, policy.Id)).Count);
+    }
+
+    [Theory]
+    [InlineData(HistoryWriter.Interceptor)]
+    [InlineData(HistoryWriter.Trigger)]
+    public async Task Reinsert_in_one_transaction_has_one_version_at_each_boundary(HistoryWriter writer)
+    {
+        await using var h = await CreateAsync(writer, "reinsert_" + writer, new MutableTimeProvider(_t0));
+        await using var tx = await h.Db.Database.BeginTransactionAsync(Ct);
+        var policy = NewPolicy();
+        h.Db.Add(policy);
+        await h.Db.SaveChangesAsync(Ct);
+        h.Db.Remove(policy);
+        await h.Db.SaveChangesAsync(Ct);
+        var replacement = NewPolicy("NEW");
+        replacement.Id = policy.Id;
+        h.Db.Add(replacement);
+        await h.Db.SaveChangesAsync(Ct);
+        await tx.CommitAsync(Ct);
+        var versions = await ReadHistoryAsync(h.ConnectionString, policy.Id);
+        Assert.Equal(3, versions.Count);
+        AssertWellFormedChain(versions);
+        Assert.True(versions[2].IsOpen);
+        Assert.Equal("ACME-1", (await h.Db.Policies.AsOf(versions[0].ValidFrom).SingleAsync(Ct)).Number);
+        Assert.Equal("NEW", (await h.Db.Policies.AsOf(versions[2].ValidFrom).SingleAsync(Ct)).Number);
+    }
 
     [Theory]
     [InlineData(HistoryWriter.Interceptor)]

@@ -32,7 +32,7 @@ columns:
 
 | statement | history |
 |---|---|
-| `INSERT` | inserts an open version: `valid_from = now()`, `valid_to = 'infinity'`, `operation = 1` |
+| `INSERT` | opens a version ending at infinity with `operation = 1` |
 | `UPDATE` | if no versioned column changed, nothing; otherwise closes the open version and inserts a new one that starts exactly where it ended, `operation = 2` |
 | `DELETE` | closes the open version and inserts a tombstone with an empty period, `operation = 3` |
 
@@ -40,8 +40,9 @@ The open version is closed at `GREATEST(now(), valid_from + interval '1 microsec
 transaction's start time, so two transactions racing on one row could otherwise close a version before
 it began; the clamp keeps every period strictly positive and the chain contiguous.
 
-Because `now()` is fixed for the whole transaction, every history row a transaction writes carries the
-same instant.
+Each insert starts at the transaction time unless the same key has a later recorded deletion.
+In that case the new version starts at the deletion boundary. Deleting and reinserting a key in
+one transaction therefore leaves a single matching version at each boundary.
 
 ## Change context
 
@@ -90,7 +91,7 @@ For the `policies` example above, a role that inserts, updates and deletes polic
 | Privilege on `policies_history` | What the trigger uses it for |
 |---|---|
 | `INSERT` on the versioned columns, period endpoints, operation and five change-context columns | Write a version or a delete marker. PostgreSQL supplies `history_id` and the optional `db_session_user`. |
-| `SELECT` on `id`, `valid_from` and `valid_to` | Find the open version and calculate its closing time. Include every key column for a composite key. |
+| `SELECT` on `id`, `valid_from` and `valid_to` | Check the last closed period on insert and calculate closing times on update and delete. Include every key column for a composite key. |
 | `UPDATE` on `valid_to` | Close the open version. |
 
 These grants also let the application role insert history directly and change period ends. A

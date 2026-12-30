@@ -20,7 +20,19 @@ wrong before. The one exception is 1.4, which renames two `ChangeContext` member
 - For PostgreSQL 14 or 15, set the actual server version in `UseNpgsql` (for example
   `SetPostgresVersion(14, 0)`). Npgsql 11 now generates SQL for PostgreSQL 16 by default.
 
-The Hindsight upgrade requires no database migration. Review the
+### Refresh existing trigger functions
+
+To protect reused keys from overlapping periods, update each existing trigger function. Generate
+a creation script for the current model in Trigger mode with `dotnet ef dbcontext script`.
+Copy only the complete `CREATE OR REPLACE FUNCTION …_write()` statements for your temporal tables
+into a reviewed migration and apply it as the function owner. Keep the existing triggers and tables.
+An empty migration alone does not refresh the functions. New installations get this logic automatically.
+
+Both writers need `SELECT` on history key and period columns even for inserts. Interceptor updates
+also need to read the versioned source columns by primary key. Check any row-level policies under
+the runtime login. The update preserves existing history and does not repair earlier snapshots.
+
+Review the
 [EF Core 11 breaking changes](https://learn.microsoft.com/en-us/ef/core/what-is-new/ef-core-11.0/breaking-changes)
 and [Npgsql EF Core 11 release notes](https://www.npgsql.org/efcore/release-notes/11.0.html) for changes
 that affect your application.

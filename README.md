@@ -125,7 +125,11 @@ Two writers fill the history table, same contract:
 | Catches `ExecuteUpdate` / raw SQL / other writers | ❌ | ✅ |
 | Timestamp | `TimeProvider`, one per `SaveChanges` | `now()`, one per transaction |
 | Superuser needed | no | no — trigger functions need only table ownership |
-| Measured overhead on a 100-row `SaveChanges` | +4.4 to +8.0 ms | +5.6 to +6.8 ms |
+| Earlier baseline on a 100-row `SaveChanges` | +4.4 to +8.0 ms | +5.6 to +6.8 ms |
+| 512-row update, isolated run (mean / allocated) | 34.50 ms / 3.56 MB | Not measured |
+
+Both writers keep periods disjoint when a deleted key is reused. For existing trigger installations,
+follow the [upgrade guide](https://horesse.github.io/hindsight-efcore/nightly/reference/upgrading#upgrading-to-11-0).
 
 **Trigger** is recommended for production. Interceptor exists for environments where you cannot
 create trigger functions at all, and as a reference implementation. See

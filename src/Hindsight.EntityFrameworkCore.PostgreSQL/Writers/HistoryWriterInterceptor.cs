@@ -1,3 +1,4 @@
+using System.Data.Common;
 using System.Runtime.CompilerServices;
 using Hindsight.Infrastructure;
 using Microsoft.EntityFrameworkCore;
@@ -15,18 +16,31 @@ namespace Hindsight.Writers;
 /// timestamp per <c>SaveChanges</c>, taken from the registered <see cref="TimeProvider"/>. Intervals
 /// are half-open <c>[valid_from, valid_to)</c> (DESIGN.md D3, D5).
 /// </summary>
-internal sealed class HistoryWriterInterceptor : SaveChangesInterceptor
+internal sealed class HistoryWriterInterceptor : SaveChangesInterceptor, IDbCommandInterceptor
 {
     // State that must survive from SavingChanges to SavedChanges. Keyed by the context instance:
     // EF Core forbids concurrent operations on one context, so there is at most one live entry per
-    // context, removed in SavedChanges / SaveChangesFailed. Deliberately not a plain field — the
+    // context, removed on completion, failure or cancellation. Deliberately not a plain field — the
     // interceptor is shared between contexts and a field would race.
     private readonly ConditionalWeakTable<DbContext, SaveState> _pending = new();
+
+    // A later interceptor can suppress SaveChanges with any result, including a positive
+    // count. Only observe EF's SaveChanges commands, never queries or bulk operations.
+    public DbCommand CommandInitialized(CommandEndEventData eventData, DbCommand result)
+    {
+        if (eventData.CommandSource == CommandSource.SaveChanges && eventData.Context is { } context
+            && _pending.TryGetValue(context, out var state))
+        {
+            state.HasSaveCommand = true;
+        }
+
+        return result;
+    }
 
     public override InterceptionResult<int> SavingChanges(
         DbContextEventData eventData, InterceptionResult<int> result)
     {
-        if (eventData.Context is { } context && IsEnabled(context))
+        if (!result.HasResult && eventData.Context is { } context && IsEnabled(context))
         {
             Prepare(context);
         }
@@ -39,7 +53,7 @@ internal sealed class HistoryWriterInterceptor : SaveChangesInterceptor
         InterceptionResult<int> result,
         CancellationToken cancellationToken = default)
     {
-        if (eventData.Context is { } context && IsEnabled(context))
+        if (!result.HasResult && eventData.Context is { } context && IsEnabled(context))
         {
             await PrepareAsync(context, cancellationToken);
         }
@@ -49,10 +63,16 @@ internal sealed class HistoryWriterInterceptor : SaveChangesInterceptor
 
     public override int SavedChanges(SaveChangesCompletedEventData eventData, int result)
     {
-        if (eventData.Context is { } context && _pending.TryGetValue(context, out var state))
+        if (eventData.Context is { } context && _pending.Remove(context, out var state))
         {
-            _pending.Remove(context);
-            Complete(context, state);
+            if (state.HasSaveCommand)
+            {
+                Complete(context, state);
+            }
+            else
+            {
+                state.TransactionOutcome.Abort(context);
+            }
         }
 
         return base.SavedChanges(eventData, result);
@@ -61,36 +81,47 @@ internal sealed class HistoryWriterInterceptor : SaveChangesInterceptor
     public override async ValueTask<int> SavedChangesAsync(
         SaveChangesCompletedEventData eventData, int result, CancellationToken cancellationToken = default)
     {
-        if (eventData.Context is { } context && _pending.TryGetValue(context, out var state))
+        if (eventData.Context is { } context && _pending.Remove(context, out var state))
         {
-            _pending.Remove(context);
-            await CompleteAsync(context, state, cancellationToken);
+            if (state.HasSaveCommand)
+            {
+                await CompleteAsync(context, state, cancellationToken);
+            }
+            else
+            {
+                await state.TransactionOutcome.AbortAsync(context);
+            }
         }
 
         return await base.SavedChangesAsync(eventData, result, cancellationToken);
     }
 
-    public override void SaveChangesFailed(DbContextErrorEventData eventData)
-    {
-        if (eventData.Context is { } context && _pending.TryGetValue(context, out var state))
-        {
-            _pending.Remove(context);
-            RollbackAndDispose(context, state.TransactionOutcome);
-        }
+    public override void SaveChangesCanceled(DbContextEventData eventData)
+        => Abort(eventData.Context);
 
-        base.SaveChangesFailed(eventData);
+    public override Task SaveChangesCanceledAsync(DbContextEventData eventData, CancellationToken cancellationToken = default)
+        => AbortAsync(eventData.Context);
+
+    public override void SaveChangesFailed(DbContextErrorEventData eventData)
+        => Abort(eventData.Context);
+
+    public override Task SaveChangesFailedAsync(DbContextErrorEventData eventData, CancellationToken cancellationToken = default)
+        => AbortAsync(eventData.Context);
+
+    private void Abort(DbContext? context)
+    {
+        if (context is not null && _pending.Remove(context, out var state))
+        {
+            state.TransactionOutcome.Abort(context);
+        }
     }
 
-    public override async Task SaveChangesFailedAsync(
-        DbContextErrorEventData eventData, CancellationToken cancellationToken = default)
+    private async Task AbortAsync(DbContext? context)
     {
-        if (eventData.Context is { } context && _pending.TryGetValue(context, out var state))
+        if (context is not null && _pending.Remove(context, out var state))
         {
-            _pending.Remove(context);
-            await RollbackAndDisposeAsync(context, state.TransactionOutcome, cancellationToken);
+            await state.TransactionOutcome.AbortAsync(context);
         }
-
-        await base.SaveChangesFailedAsync(eventData, cancellationToken);
     }
 
     private static bool IsEnabled(DbContext context)
@@ -126,7 +157,7 @@ internal sealed class HistoryWriterInterceptor : SaveChangesInterceptor
         }
         catch
         {
-            RollbackAndDispose(context, transactionOutcome);
+            transactionOutcome.Abort(context);
             throw;
         }
 
@@ -150,34 +181,11 @@ internal sealed class HistoryWriterInterceptor : SaveChangesInterceptor
         }
         catch
         {
-            await RollbackAndDisposeAsync(context, transactionOutcome, cancellationToken);
+            await transactionOutcome.AbortAsync(context);
             throw;
         }
 
         _pending.AddOrUpdate(context, new SaveState(timestamp, changeContext, rows, transactionOutcome));
-    }
-
-    private static void RollbackAndDispose(DbContext context, HistoryWriterTransaction.Outcome transactionOutcome)
-    {
-        if (transactionOutcome.OwnedTransaction is { } transaction)
-        {
-            transaction.Rollback();
-            transaction.Dispose();
-        }
-
-        transactionOutcome.CloseAmbientConnection(context);
-    }
-
-    private static async Task RollbackAndDisposeAsync(
-        DbContext context, HistoryWriterTransaction.Outcome transactionOutcome, CancellationToken cancellationToken)
-    {
-        if (transactionOutcome.OwnedTransaction is { } transaction)
-        {
-            await transaction.RollbackAsync(cancellationToken);
-            await transaction.DisposeAsync();
-        }
-
-        await transactionOutcome.CloseAmbientConnectionAsync(context);
     }
 
     private IReadOnlyList<PendingHistoryRow>? Snapshot(
@@ -254,7 +262,7 @@ internal sealed class HistoryWriterInterceptor : SaveChangesInterceptor
         {
             if (state.TransactionOutcome.OwnedTransaction is { } transaction)
             {
-                await transaction.RollbackAsync(cancellationToken);
+                await transaction.RollbackAsync(CancellationToken.None);
             }
 
             RestoreEntityStates(state.Rows);
@@ -296,5 +304,8 @@ internal sealed class HistoryWriterInterceptor : SaveChangesInterceptor
         DateTimeOffset Timestamp,
         ChangeContext ChangeContext,
         IReadOnlyList<PendingHistoryRow> Rows,
-        HistoryWriterTransaction.Outcome TransactionOutcome);
+        HistoryWriterTransaction.Outcome TransactionOutcome)
+    {
+        public bool HasSaveCommand { get; set; }
+    }
 }

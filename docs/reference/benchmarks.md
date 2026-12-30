@@ -18,7 +18,25 @@ Compare the writers using the baseline from the same run. To re-run the benchmar
 dotnet run -c Release --project benchmarks/Hindsight.Benchmarks -- --filter '*'
 ```
 
+## Updating a full batch
+
+These Interceptor runs each measured 20 saves of 512 updates on PostgreSQL 17 with the same
+benchmark harness. The first run of the new writer overlapped other checks. The isolated run
+gives a better comparison. The allocation reduction was consistent across both runs.
+
+| Interceptor writer | Mean | Median | Managed allocations |
+|---|---:|---:|---:|
+| Before (`377567c`) | 43.97 ms | 43.33 ms | 4.54 MB |
+| Key-only updates, concurrent checks | 53.19 ms | 41.62 ms | 3.54 MB |
+| Key-only updates, isolated | 34.50 ms | 32.40 ms | 3.56 MB |
+
+Updates send only primary keys. PostgreSQL copies the saved values from the source table and
+joins each updated row to its period boundary in the same statement.
+
 ## Insert, update, delete
+
+The tables below predate the checks for reused keys and the update snapshot join. The mutation
+suite also covers 511, 512, 513 and 1,000 rows to measure the cost of crossing a batch boundary.
 
 Mean time of one `SaveChanges` over N temporal entities:
 

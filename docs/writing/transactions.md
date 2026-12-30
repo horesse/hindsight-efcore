@@ -18,6 +18,9 @@ transaction `SaveChanges` runs in:
 Without a provider or `WithReason`, it opens none: the trigger writes history inside the same
 statement anyway.
 
+On cancellation or failure, Hindsight rolls back and disposes any transaction it opened.
+You remain responsible for a transaction you started, including an ambient scope.
+
 ## Your own transaction
 
 Begin a transaction before `SaveChanges` and Hindsight uses it:

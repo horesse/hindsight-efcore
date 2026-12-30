@@ -108,6 +108,25 @@ internal static class HistoryWriterTransaction
 
         public bool OpenedConnectionForAmbientTransaction { get; } = openedConnectionForAmbientTransaction;
 
+        public void Abort(DbContext context)
+        {
+            using var transaction = OwnedTransaction;
+            transaction?.Rollback();
+            CloseAmbientConnection(context);
+        }
+
+        public async Task AbortAsync(DbContext context)
+        {
+            await using var transaction = OwnedTransaction;
+            if (transaction is not null)
+            {
+                // A cancelled save must still release its transaction.
+                await transaction.RollbackAsync(CancellationToken.None);
+            }
+
+            await CloseAmbientConnectionAsync(context);
+        }
+
         public void CloseAmbientConnection(DbContext context)
         {
             if (OpenedConnectionForAmbientTransaction)

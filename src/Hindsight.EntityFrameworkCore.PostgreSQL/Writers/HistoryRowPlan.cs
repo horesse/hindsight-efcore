@@ -36,11 +36,9 @@ internal sealed class PendingHistoryRow
     public IEntityType SourceEntityType => Plan.SourceEntityType;
 
     /// <summary>
-    /// Versioned column values. Populated up front for <c>Deleted</c> from <c>OriginalValues</c> — a
-    /// placeholder good only for its (always-trustworthy) key columns, see the remarks on that branch
-    /// in <see cref="HistoryRowPlan.BuildPending"/> — then overwritten by
-    /// <see cref="DeletedRowSnapshotReader"/> with the row's real values before the delete. Filled
-    /// after the save for <c>Added</c>/<c>Modified</c> (from current values, so generated keys land).
+    /// For deletes, start with the full source key and let <see cref="DeletedRowSnapshotReader"/>
+    /// fill the stored values before EF deletes the row. Insert values are collected
+    /// after the save. Updates only bind the full key and read the saved row in SQL.
     /// </summary>
     public Dictionary<string, object?> Values { get; } = new(StringComparer.Ordinal);
 }
@@ -173,23 +171,6 @@ internal static class HistoryRowPlan
 
                 if (state == EntityState.Deleted)
                 {
-                    // Placeholder only. EntityEntry.OriginalValues is the entity's real last-known state
-                    // when it was loaded by a query, but for a "delete by id" that never loaded the entity
-                    // (Remove(new T { Id = id }), or Attach then Remove) it is just whatever CLR-default
-                    // stub values the caller's instance happened to hold — and the two cases are not
-                    // reliably distinguishable from here. What's written here is only good enough to carry
-                    // the (always-trustworthy, since the caller had to set it to identify the row) primary
-                    // key through to DeletedRowSnapshotReader, which unconditionally overwrites every
-                    // versioned column — key columns and nested members included — with the row's real
-                    // values read fresh from the source table before the delete. Never write history rows
-                    // from this loop's output without that step running first.
-                    foreach (var column in plan.Columns)
-                    {
-                        row.Values[column.Column] = column.IsNested
-                            ? null
-                            : entry.OriginalValues[(IProperty)column.Property];
-                    }
-
                     // The lock query always identifies the original row by its full source key.
                     foreach (var key in entry.Metadata.FindPrimaryKey()!.Properties)
                     {
@@ -209,7 +190,7 @@ internal static class HistoryRowPlan
     }
 
     /// <summary>
-    /// Re-reads current values for <c>Added</c>/<c>Modified</c> rows after the save completed, so
+    /// Reads inserted values and updated keys after the save completes, so
     /// store-generated keys and database defaults land in history.
     /// </summary>
     public static void FillGeneratedValues(IReadOnlyList<PendingHistoryRow> rows)
@@ -218,6 +199,16 @@ internal static class HistoryRowPlan
         {
             if (row.Entry is not { } entry)
             {
+                continue;
+            }
+
+            if (row.State == EntityState.Modified)
+            {
+                foreach (var key in entry.Metadata.FindPrimaryKey()!.Properties)
+                {
+                    row.Values[key.GetColumnName()!] = entry.CurrentValues[key];
+                }
+
                 continue;
             }
 

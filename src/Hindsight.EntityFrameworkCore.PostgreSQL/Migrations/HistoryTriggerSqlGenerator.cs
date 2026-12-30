@@ -114,6 +114,11 @@ internal static class HistoryTriggerSqlGenerator
         var keyMatch = string.Join(
             " AND ",
             model.KeyColumns.Select(column => $"{sql.DelimitIdentifier(column)} = OLD.{sql.DelimitIdentifier(column)}"));
+        var insertedKey = string.Join(
+            " AND ",
+            model.KeyColumns.Select(column => $"{sql.DelimitIdentifier(column)} = NEW.{sql.DelimitIdentifier(column)}"));
+        var insertStart = $"GREATEST(_now, (SELECT {validTo} FROM {historyTable} WHERE {insertedKey} "
+            + $"AND {validTo} <> {Infinity} ORDER BY {validFrom} DESC LIMIT 1))";
         var closeStatement =
             $"UPDATE {historyTable} SET {validTo} = GREATEST(_now, {validFrom} + INTERVAL '1 microsecond') "
             + $"WHERE {keyMatch} AND {validTo} = {Infinity} "
@@ -138,7 +143,7 @@ internal static class HistoryTriggerSqlGenerator
         body.Append("BEGIN\n");
         body.Append("    IF (TG_OP = 'INSERT') THEN\n");
         body.Append("        INSERT INTO ").Append(historyTable).Append(" (").Append(insertColumns).Append(")\n");
-        body.Append("        VALUES (").Append(ValuesFrom("NEW", (int)HistoryOperation.Insert, "_now", Infinity)).Append(");\n");
+        body.Append("        VALUES (").Append(ValuesFrom("NEW", (int)HistoryOperation.Insert, insertStart, Infinity)).Append(");\n");
         body.Append("        RETURN NEW;\n");
         body.Append("    ELSIF (TG_OP = 'UPDATE') THEN\n");
         body.Append("        IF ").Append(newTuple).Append(" IS NOT DISTINCT FROM ").Append(oldTuple).Append(" THEN\n");

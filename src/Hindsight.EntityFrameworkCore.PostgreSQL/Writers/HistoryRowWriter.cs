@@ -95,7 +95,7 @@ internal static class HistoryRowWriter
         var templates = TemplatesFor(row.Plan, sqlHelper);
         var statement = templates.For(row.State);
         command.CommandText = statement.SingleSql;
-        templates.Input.BindSingle(command, row);
+        statement.Input.BindSingle(command, row);
         BindSharedParameters(command.Parameters, command, templates, statement.Operation, timestamp, changeContext);
     }
 
@@ -121,8 +121,8 @@ internal static class HistoryRowWriter
             }
 
             var command = batch.CreateBatchCommand();
-            var values = templates.Input.BindBatch(command, parameterFactory, rows, index, next);
-            command.CommandText = templates.SqlBeforeInput + values + statement.SqlAfterInput;
+            var values = statement.Input.BindBatch(command, parameterFactory, rows, index, next);
+            command.CommandText = statement.SqlBeforeInput + values + statement.SqlAfterInput;
             BindSharedParameters(command.Parameters, parameterFactory, templates, statement.Operation, timestamp, changeContext);
             batch.BatchCommands.Add(command);
             index = next;
@@ -174,38 +174,64 @@ internal static class HistoryRowWriter
             .Concat(contextBindings.Select(binding => binding.Item1)));
         var insertInto = $"INSERT INTO {table} ({insertColumns}, {validFrom}, {validTo}, {operationColumn})";
 
-        var maxRows = input.RowsPerStatement(contextBindings.Length + 2);
-        var updateMaxRows = plan.KeyColumns.Count == plan.SourceEntityType.FindPrimaryKey()!.Properties.Count ? maxRows : 1;
-        var keyMatch = string.Join(" AND ", plan.KeyColumns.Select(key =>
-            $"h.{sqlHelper.DelimitIdentifier(key)} = i.{TemporalValues.ColumnName(columns.FindIndex(column => column.Name == key))}"));
-        var close = $"""
-            , closed AS (
-                UPDATE {table} AS h SET {validTo} = GREATEST(@ts, h.{validFrom} + INTERVAL '1 microsecond')
-                FROM input AS i WHERE {keyMatch} AND h.{validTo} = {Infinity}
-                RETURNING i.row_index, h.{validTo} AS closed_at
-            )
-            """;
-        // The scalar lookup also keeps the cardinality error if a chain has multiple open rows.
-        // Tombstones reuse the same clamped instant for both sides of their empty interval.
-        const string start = "COALESCE((SELECT closed_at FROM closed WHERE closed.row_index = i.row_index), @ts)";
-        var add = $" {insertInto} SELECT {insertValues}, @ts, {Infinity}, @op FROM input AS i ORDER BY i.row_index";
-        var update = close + $" {insertInto} SELECT {insertValues}, {start}, {Infinity}, @op FROM input AS i ORDER BY i.row_index";
-        var delete = close + $"""
-            , version_starts AS MATERIALIZED (SELECT i.*, {start} AS starts_at FROM input AS i)
-            {insertInto} SELECT {insertValues}, i.starts_at, i.starts_at, @op FROM version_starts AS i ORDER BY i.row_index
+        var keys = plan.SourceEntityType.FindPrimaryKey()!.Properties.Select(key =>
+            new TemporalValues.Column(key.GetColumnName()!, key.GetRelationalTypeMapping())).ToList();
+        var keyInput = new TemporalValues(keys);
+        var source = sqlHelper.DelimitIdentifier(plan.SourceEntityType.GetTableName()!, plan.SourceEntityType.GetSchema());
+        var sourceMatch = string.Join(" AND ", keys.Select((key, index) =>
+            $"s.{sqlHelper.DelimitIdentifier(key.Name)} = i.{TemporalValues.ColumnName(index)}"));
+        var storedValues = string.Join(", ", columns.Select(column => $"s.{sqlHelper.DelimitIdentifier(column.Name)}")
+            .Concat(contextBindings.Select(binding => binding.Item1)));
+
+        string Match(List<TemporalValues.Column> fields) => string.Join(" AND ", plan.KeyColumns.Select(key =>
+            $"h.{sqlHelper.DelimitIdentifier(key)} = i.{TemporalValues.ColumnName(fields.FindIndex(column => column.Name == key))}"));
+
+        // The latest closed period can end after the clock value, even in a single transaction.
+        var add = $"""
+            {insertInto}
+            SELECT {insertValues}, GREATEST(@ts, (SELECT h.{validTo} FROM {table} AS h
+                WHERE {Match(columns)} AND h.{validTo} <> {Infinity} ORDER BY h.{validFrom} DESC LIMIT 1)), {Infinity}, @op
+            FROM input AS i ORDER BY i.row_index
             """;
 
-        var prefix = $"WITH input({input.ColumnNames}) AS (";
-        var singlePrefix = prefix + input.SingleRowSql;
-        return new HistoryTemplates(input, contextBindings, prefix,
-            new Statement(add, singlePrefix, HistoryOperation.Insert, maxRows),
-            new Statement(update, singlePrefix, HistoryOperation.Update, updateMaxRows),
-            new Statement(delete, singlePrefix, HistoryOperation.Delete, updateMaxRows));
+        // Join once instead of rescanning closed for every input. An ambiguous chain must
+        // still fail: a NULL boundary violates the mandatory valid_from constraint.
+        string Close(string match) => $"""
+            , closed AS (
+                UPDATE {table} AS h SET {validTo} = GREATEST(@ts, h.{validFrom} + INTERVAL '1 microsecond')
+                FROM input AS i WHERE {match} AND h.{validTo} = {Infinity}
+                RETURNING i.row_index, h.{validTo} AS closed_at
+            ), boundaries AS (
+                SELECT row_index, CASE WHEN count(*) = 1 THEN max(closed_at) END AS starts_at
+                FROM closed GROUP BY row_index
+            )
+            """;
+        const string start = "CASE WHEN b.row_index IS NULL THEN @ts ELSE b.starts_at END";
+        // An attached stub or stale tracked entity cannot supply a complete snapshot.
+        // Fail on a missing source row (including an invisible row under RLS).
+        var update = $"""
+            {Close(Match(keys))}
+            {insertInto}
+            SELECT {storedValues}, CASE WHEN s.{sqlHelper.DelimitIdentifier(keys[0].Name)} IS NOT NULL THEN {start} END, {Infinity}, @op
+            FROM input AS i LEFT JOIN boundaries AS b ON b.row_index = i.row_index
+            LEFT JOIN {source} AS s ON {sourceMatch} ORDER BY i.row_index
+            """;
+        var delete = $"""
+            {Close(Match(columns))}
+            {insertInto} SELECT {insertValues}, {start}, {start}, @op
+            FROM input AS i LEFT JOIN boundaries AS b ON b.row_index = i.row_index ORDER BY i.row_index
+            """;
+
+        var shared = contextBindings.Length + 2;
+        var fullKey = plan.KeyColumns.Count == keys.Count;
+        return new HistoryTemplates(contextBindings,
+            new Statement(input, add, HistoryOperation.Insert, input.RowsPerStatement(shared)),
+            new Statement(keyInput, update, HistoryOperation.Update, fullKey ? keyInput.RowsPerStatement(shared) : 1),
+            new Statement(input, delete, HistoryOperation.Delete, fullKey ? input.RowsPerStatement(shared) : 1));
     }
 
     private sealed record HistoryTemplates(
-        TemporalValues Input, (string Name, RelationalTypeMapping Mapping)[] ContextBindings, string SqlBeforeInput,
-        Statement Insert, Statement Update, Statement Delete)
+        (string Name, RelationalTypeMapping Mapping)[] ContextBindings, Statement Insert, Statement Update, Statement Delete)
     {
         public Statement For(EntityState state) => state switch
         {
@@ -216,10 +242,12 @@ internal static class HistoryRowWriter
         };
     }
 
-    private sealed class Statement(string sqlAfterInput, string singlePrefix, HistoryOperation operation, int maxRows)
+    private sealed class Statement(TemporalValues input, string sqlAfterInput, HistoryOperation operation, int maxRows)
     {
-        public string SqlAfterInput { get; } = ")" + sqlAfterInput;
-        public string SingleSql { get; } = singlePrefix + ")" + sqlAfterInput;
+        public TemporalValues Input { get; } = input;
+        public string SqlBeforeInput { get; } = $"WITH input({input.ColumnNames}) AS (";
+        public string SqlAfterInput { get; } = ") " + sqlAfterInput;
+        public string SingleSql { get; } = $"WITH input({input.ColumnNames}) AS ({input.SingleRowSql}) {sqlAfterInput}";
         public short Operation { get; } = (short)operation;
         public int MaxRows { get; } = maxRows;
     }

@@ -56,8 +56,10 @@ Revisit if: a column kind still diverges after mirroring (ranges, composite/enum
   so Npgsql enlists it in the ambient transaction and every command from here on — the data write, the
   history `INSERT`, the trigger writer's `set_config` push — rides that enlistment with no separate
   `DbTransaction`; commit/rollback is then the ambient scope's job (`docs/writing/transactions.md` →
-  Ambient TransactionScope). In `SavedChanges` — after the batch, so store-generated keys are known — it re-reads current
-  values for `Added`/`Modified` and writes the history rows on the same connection and transaction
+  Ambient TransactionScope). In `SavedChanges` — after the batch, so store-generated keys are known — it binds inserted
+  values and the full primary keys of updates. The update statement joins the source table on those
+  keys so a partial attach or stale tracked value cannot leak into a version. History is written
+  on the same connection and transaction
   via parameterised SQL (`ISqlGenerationHelper` for identifiers, each history column's
   `RelationalTypeMapping` for values). It commits only the transaction it started itself. History
   inserts read from a `VALUES` relation. Consecutive rows of the same entity type and operation share
@@ -66,13 +68,18 @@ Revisit if: a column kind still diverges after mirroring (ranges, composite/enum
   can share that chain. Both the history write and the delete snapshot cache their SQL shapes and
   bindings by model plan and SQL generation helper. A single row uses a prebuilt statement on one
   command, and each save binds its own values. Cross-hook state is keyed by the `DbContext` instance.
+  An EF command tagged `CommandSource.SaveChanges` marks the save as active. A later interceptor
+  can suppress a save with any result count, so completion without a save command discards the
+  pending snapshots. This check never parses SQL or captures bulk operations (D4). Both writers
+  release their own transactions on cancellation and failure without reusing a cancelled token.
   Timestamp from `TimeProvider`
   (`CoreOptionsExtension.ApplicationServiceProvider` → `TimeProvider` ?? `TimeProvider.System`), one
   per `SaveChanges`. Before deleting, a batched `SELECT ... FOR UPDATE` reads and locks source rows by
   their full primary key. An input ordinal ties each snapshot to its pending row and identifies a
   missing row before EF sends the delete. For each `Modified`/`Deleted` group, a data-modifying CTE
   closes the open versions with `GREATEST(@ts, valid_from + interval '1 microsecond')` and returns
-  the boundary for each input ordinal. The outer `INSERT` uses that boundary for the corresponding
+  the boundary for each input ordinal. The outer `INSERT` joins grouped boundaries by ordinal, avoiding a scan per input. Multiple
+  closures for one input yield a null start and fail the mandatory period constraint. It uses the boundary for the corresponding
   version (falling back to `@ts` when there was no open version), the same clamp the trigger applies.
   Guaranteed as a result: a version chain is always
   contiguous with strictly positive intervals and exactly one open version, whatever `@ts` a
@@ -288,7 +295,10 @@ against a real database, arbitrarily long after the entities were defined.
 
 Intervals are half-open `[valid_from, valid_to)`, everything is `timestamptz` in UTC.
 
-**Row per operation.** `insert` closes nothing and writes one open row (`valid_to = 'infinity'`).
+**Row per operation.** Insert closes nothing and writes one open row ending at infinity.
+Both writers look up the latest closed period by key in descending start order (D5 version index).
+A reused key starts at the later of the captured time and that period's end. This preserves gaps
+and prevents overlap when a deletion was advanced by the microsecond clamp in D3.
 `update` closes the open row (`valid_to = @ts`) and writes a new open row. `delete` closes the open
 row and writes a **tombstone**: `operation = 3`, `valid_from = valid_to = @ts` — an empty interval.
 It never satisfies an `AsOf` predicate (`valid_from <= t AND valid_to > t`), so a deleted entity has

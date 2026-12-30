@@ -6,9 +6,7 @@ namespace Hindsight.Benchmarks;
 /// <summary>
 /// Cost of updating and deleting existing temporal entities across the three writer modes. Each
 /// measured call is one <c>SaveChanges</c> over <see cref="EntityCount"/> already-persisted policies;
-/// <c>[IterationSetup]</c> truncates and re-seeds those rows and is not measured. Row counts stop at
-/// 100 — the writer's per-row work is linear, so 1000 adds run time and re-seed cost without new
-/// information.
+/// <c>[IterationSetup]</c> truncates and re-seeds those rows and is not measured. Include both sides of the 512-row history batch boundary.
 /// </summary>
 [Config(typeof(BenchmarkConfig))]
 public class SaveChangesMutationBenchmarks
@@ -22,7 +20,7 @@ public class SaveChangesMutationBenchmarks
     public HistoryMode Mode { get; set; }
 
     /// <summary>How many policies a single <c>SaveChanges</c> updates or deletes.</summary>
-    [Params(1, 100)]
+    [Params(1, 100, 511, 512, 513, 1000)]
     public int EntityCount { get; set; }
 
     /// <summary>Creates the throwaway database and the schema once for this benchmark case.</summary>

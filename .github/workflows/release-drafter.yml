@@ -35,7 +35,7 @@ jobs:
     permissions:
       contents: write # update the draft release
     steps:
-      - uses: release-drafter/release-drafter@v7
+      - uses: release-drafter/release-drafter@v8
         with:
           version: ${{ inputs.version }}
         env:
@@ -47,6 +47,6 @@ jobs:
     permissions:
       pull-requests: write # autolabeler
     steps:
-      - uses: release-drafter/release-drafter/autolabeler@v7
+      - uses: release-drafter/release-drafter/autolabeler@v8
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
